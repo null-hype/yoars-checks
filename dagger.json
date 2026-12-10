@@ -1,0 +1,7 @@
+{
+  "name": "yoars-workspace",
+  "engineVersion": "v0.21.8",
+  "sdk": {
+    "source": "go"
+  }
+}
