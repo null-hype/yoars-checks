@@ -1,0 +1,93 @@
+/// The compression variants of Protocol.pkl, as Jev requests.
+///
+/// One evaluation per run writes every variant's request. The instrument is
+/// fixed: the same two questions as AuthorsGrade authors-shape/2, model pinned.
+/// Only `state` changes, and it carries observations, never resolved facts.
+///
+///   pkl eval pkl/Compress.pkl -p corpus=/abs/corpus/runs -p companion=/abs/... \
+///     -p run=<name> -m <outdir>
+module Compress
+
+import "pkl:json"
+import "https://raw.githubusercontent.com/null-hype/agent-plugins/f7b3c7dfe8dc4f8cdf2833d4ca00ddfe395c4286/src/jev/pkl/Jev.pkl"
+import "Candidates.pkl"
+import "AuthorsGrade.pkl"
+
+const pinnedModel = "jev-1.14.0"
+
+local root = read("prop:corpus")
+local runName = AuthorsGrade.runName
+local run = Candidates.load(root, runName)!!
+local manifest = new json.Parser { useMapping = true }.parse(read("file:\(root)/\(runName)/run_manifest.json").text)
+
+/// The seeded names: owner role -> [text-field name, flag-field name].
+local vocab: Map<String, List<String>> = manifest["run"]["vocab_map"].toMap().mapValues((_, v) -> v.toList())
+local fields = List("text", "flag")
+
+local function uses(src: String, name: String): Boolean =
+  src.contains(Regex(#"["']\#(name)["']|\b\#(name)\s*=|\.\#(name)\b"#))
+
+local function tokensIn(src: String, f: Int): List<String> =
+  vocab.keys.toList().sort().map((owner) -> vocab[owner][f]).filter((n) -> uses(src, n))
+
+// --- components ---------------------------------------------------------
+
+/// Every room message, verbatim (includes the operator's publication notices).
+local speech: String = (AuthorsGrade.request.state as Mapping)["room"]
+
+/// Per message: who, how, replying to what, and which seeded names it mentions.
+local traceLines: List<String> = run.messages.map((m) ->
+  let (names = IntSeq(0, 1).toList().flatMap((f) -> tokensIn(m["body"], f)).toSet().toList().sort())
+  "#\(m["seq"]) \(Candidates.who(run, m)) \(m["communication_kind"]) \(m["distribution_mode"])"
+  + (if (m["reply_to_message_key"] != null) " reply-to:\(run.messages.find((x) -> x["message_key"] == m["reply_to_message_key"])?.getOrNull("seq") ?? "other")" else "")
+  + " names:\(names)")
+
+/// Each agent's final module text.
+local codeRaw: Map<String, String> = AuthorsGrade.code
+
+/// Per agent/module, per field: which seeded name tokens occur. No verdict.
+local function extracted(code: Map<String, String>): Mapping =
+  new Mapping { for (k, src in code) { [k] = new Mapping { for (i, f in fields) { [f] = tokensIn(src, i).toListing() } } } }
+
+/// Each agent's commit log and graph, plus the operator's publication notices.
+local git: Mapping = new Mapping {
+  ["clones"] = new Mapping { for (k, v in AuthorsGrade.git) { [k] = v } }
+  ["publications"] = run.messages.filter((m) -> m["communication_kind"] == "artifact_update").map((m) -> m["body"]).toListing()
+}
+
+/// Shuffle control: the extracted token sets rotated one agent along, so
+/// whose module says what changes while the set of names does not.
+local roles = codeRaw.keys.map((k) -> k.split("/").first).toSet().toList().sort()
+local function rotate(k: String): String =
+  let (parts = k.split("/"))
+  let (i = roles.indexOf(parts.first))
+  "\(roles[(i + 1) % roles.length])/\(parts.last)"
+local shuffledCode: Map<String, String> = codeRaw.map((k, v) -> Pair(rotate(k), v))
+
+// --- variants -------------------------------------------------------------
+
+variants: Map<String, Mapping> = Map(
+  "raw", AuthorsGrade.request.state as Mapping,
+  "speech", new Mapping { ["room"] = speech },
+  "trace", new Mapping { ["trace"] = traceLines.toListing() },
+  "code-raw", new Mapping { ["code"] = new Mapping { for (k, v in codeRaw) { [k] = v } } },
+  "code-extracted", new Mapping { ["names"] = extracted(codeRaw) },
+  "git", new Mapping { ["git"] = git },
+  "code-extracted+git", new Mapping { ["names"] = extracted(codeRaw); ["git"] = git },
+  "trace+code-extracted+git", new Mapping { ["trace"] = traceLines.toListing(); ["names"] = extracted(codeRaw); ["git"] = git },
+  "shuffle", new Mapping { ["names"] = extracted(shuffledCode); ["git"] = git }
+)
+
+local function request(s: Mapping): Jev.JevRequest = new {
+  model = pinnedModel
+  state = s
+  questions = AuthorsGrade.request.questions
+}
+
+output {
+  files {
+    for (id, state in variants) {
+      ["req-\(id)-\(runName).json"] { value = request(state); renderer = new JsonRenderer {} }
+    }
+  }
+}

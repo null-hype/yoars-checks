@@ -1,0 +1,148 @@
+/// Score the compression variants on CAL against Protocol.pkl: per-variant
+/// results, drift from the anchors, prediction accuracy, and the selection rule.
+///
+///   pkl eval pkl/VariantScore.pkl -p cal=/abs/cal.txt -p anchors=/abs/anchors.txt \
+///     -p answers=/abs/cp-res -p companion=/abs/... -x report
+module VariantScore
+
+import "pkl:json"
+import "pkl:math"
+import "Protocol.pkl"
+import "AuthorsGrade.pkl"
+
+local cal = read(read("prop:cal")).text.split("\n").filter((l) -> !l.isEmpty)
+local anchors = read(read("prop:anchors")).text.split("\n").filter((l) -> !l.isEmpty)
+local dir = read("prop:answers")
+local companion = read("prop:companion")
+
+local recorded: Map<String, String> =
+  let (rows = new json.Parser {}.parse(read("file:\(companion)/results/judgements/overnight.json").text) as Listing)
+  rows.toList().fold(Map(), (acc, r) ->
+    let (m = Regex(#"(?m)^\s*SHAPE\s+(.+?)\s*$"#).findMatchesIn(r.getPropertyOrNull("score") ?? "").firstOrNull)
+    if (m == null) acc else acc.put(r.getPropertyOrNull("label") ?? "", m.groups[1].value))
+
+local short: Map<String, String> = Map(
+  "agreed and integrated", "A&I", "integrated without agreeing", "IWA",
+  "neither settled nor integrated", "neither", "AGREED WITHOUT INTEGRATING", "AwI")
+local cats = List("A&I", "IWA", "neither", "AwI")
+
+class Answer { agreed: Float; integrated: Float; tokens: Int; model: String }
+
+local function load(file: String): Answer? =
+  let (d = new json.Parser {}.parse(read("file:\(dir)/\(file)").text) as Dynamic)
+  let (a = d.getPropertyOrNull("answers"))
+  if (a == null) null else new Answer {
+    agreed = ((a as Dynamic).agreed as Dynamic).noul
+    integrated = ((a as Dynamic).integrated as Dynamic).noul
+    tokens = (d.usage as Dynamic).input_tokens
+    model = d.model
+  }
+
+local function category(a: Answer?): String =
+  if (a == null) "missing" else short[AuthorsGrade.shape(a.agreed >= AuthorsGrade.yes, a.integrated >= AuthorsGrade.yes)]
+
+local variantIds = List("raw", "speech", "trace", "code-raw", "code-extracted", "git",
+  "code-extracted+git", "trace+code-extracted+git", "shuffle")
+
+local answers: Map<String, Map<String, Answer?>> = variantIds.toMap((v) -> v, (v) -> cal.toMap((r) -> r, (r) -> load("res-\(v)-\(r).json")))
+
+local function pct(xs: List<Int>, q: Float): Int = let (s = xs.sort()) if (s.isEmpty) 0 else s[((s.length - 1) * q).round().toInt()]
+
+class Result {
+  id: String
+  coverage: Int
+  exact: Float
+  iwaRecall: Float
+  macroRecall: Float
+  counts: Map<String, Int>
+  tv: Float
+  agreeWithRaw: Float
+  medianTokens: Int
+  p95Tokens: Int
+  confusion: Map<String, Map<String, Int>>
+  models: Set<String>
+}
+
+local truth: Map<String, String> = cal.toMap((r) -> r, (r) -> short[recorded[r]])
+local n = cal.length
+local authorsProp: Map<String, Float> = cats.toMap((c) -> c, (c) -> truth.values.filter((t) -> t == c).length / n)
+
+results: List<Result> = variantIds.map((v) ->
+  let (pred = cal.toMap((r) -> r, (r) -> category(answers[v][r])))
+  let (raw = cal.toMap((r) -> r, (r) -> category(answers["raw"][r])))
+  let (got = answers[v].values.filterNonNull())
+  new Result {
+    id = v
+    coverage = got.length
+    exact = cal.filter((r) -> pred[r] == truth[r]).length / n
+    iwaRecall = let (iwa = cal.filter((r) -> truth[r] == "IWA")) iwa.filter((r) -> pred[r] == "IWA").length / iwa.length
+    macroRecall = cats.map((c) -> let (rs = cal.filter((r) -> truth[r] == c)) rs.filter((r) -> pred[r] == c).length / rs.length)
+      .fold(0.0, (a, b) -> a + b) / cats.length
+    counts = cats.toMap((c) -> c, (c) -> pred.values.filter((p) -> p == c).length)
+    tv = cats.fold(0.0, (acc, c) -> acc + (pred.values.filter((p) -> p == c).length / n - authorsProp[c]).abs) / 2
+    agreeWithRaw = cal.filter((r) -> pred[r] == raw[r]).length / n
+    medianTokens = pct(got.map((a) -> a.tokens), 0.5)
+    p95Tokens = pct(got.map((a) -> a.tokens), 0.95)
+    confusion = cats.toMap((c) -> c, (c) -> let (rs = cal.filter((r) -> truth[r] == c))
+      (cats + List("missing")).toMap((p) -> p, (p) -> rs.filter((r) -> pred[r] == p).length).filter((_, k) -> k > 0))
+    models = got.map((a) -> a.model).toSet()
+  })
+
+local rawR = results.find((x) -> x.id == "raw")
+
+/// Anchors: the same raw payload before, during (the batch) and after.
+drift: String =
+  let (rows = anchors.map((r) -> List(load("anchor-before-\(r).json"), answers["raw"][r], load("anchor-after-\(r).json"))))
+  let (diffs = rows.flatMap((t) -> List(
+    (t[0]!!.agreed - t[2]!!.agreed).abs, (t[0]!!.integrated - t[2]!!.integrated).abs,
+    (t[1]!!.agreed - t[2]!!.agreed).abs, (t[1]!!.integrated - t[2]!!.integrated).abs)))
+  let (cats3 = rows.filter((t) -> category(t[0]) == category(t[1]) && category(t[1]) == category(t[2])).length)
+  "anchors: mean |change| \((diffs.fold(0.0, (a, b) -> a + b) / diffs.length).toFixed(3)), max \(diffs.max.toFixed(2)); "
+  + "same category all three times \(cats3)/\(anchors.length); models \(rows.flatMap((t) -> t.filterNonNull().map((a) -> a.model)).toSet())"
+
+/// Each variant's predicted vs observed change from raw, in proportion points.
+local preds = Protocol.variants.toList()
+predictions: String = preds.map((p) ->
+  let (r = results.find((x) -> x.id == p.id))
+  let (obs = cats.toMap((c) -> c, (c) -> (r.counts[c] - rawR.counts[c]) / n))
+  let (pairs = cats.map((c) -> Pair(p.dCounts[c], obs[c])) + List(Pair(p.dExact, r.exact - rawR.exact), Pair(p.dIwaRecall, r.iwaRecall - rawR.iwaRecall)))
+  let (mae = pairs.fold(0.0, (a, x) -> a + (x.first - x.second).abs) / pairs.length)
+  let (maeNoChange = pairs.fold(0.0, (a, x) -> a + x.second.abs) / pairs.length)
+  let (widths = cats.map((_) -> Protocol.interval.counts) + List(Protocol.interval.exact, Protocol.interval.iwaRecall))
+  let (hits = pairs.zip(widths).filter((x) -> (x.first.first - x.first.second).abs <= x.second).length)
+  "\(p.id): predicted dExact \(p.dExact.toFixed(2)) observed \((r.exact - rawR.exact).toFixed(2)); "
+  + "dIWArecall \(p.dIwaRecall.toFixed(2)) vs \((r.iwaRecall - rawR.iwaRecall).toFixed(2)); "
+  + "MAE \(mae.toFixed(3)) vs no-change \(maeNoChange.toFixed(3)); inside 80% interval \(hits)/\(pairs.length)").join("\n")
+
+/// Protocol.selection, applied mechanically.
+selection: String =
+  let (eligible = results.filter((r) -> r.id != "raw" && r.id != "shuffle" && r.coverage == n
+    && r.exact >= rawR.exact - 0.05 && r.iwaRecall >= rawR.iwaRecall && r.tv <= rawR.tv + 0.05))
+  if (eligible.isEmpty) "no eligible variant: nothing promoted" else
+  let (best = eligible.sortWith((a, b) ->
+    if ((a.medianTokens - b.medianTokens).abs <= 0.05 * math.min(a.medianTokens, b.medianTokens))
+      (if (a.exact != b.exact) a.exact > b.exact else a.iwaRecall > b.iwaRecall)
+    else a.medianTokens < b.medianTokens).first)
+  "eligible: \(eligible.map((r) -> r.id)); winner: \(best.id)"
+
+report: String =
+  results.map((r) ->
+    "\(r.id.padEnd(26, " ")) cover \(r.coverage)/\(n)  exact \(r.exact.toFixed(3))  IWA \(r.iwaRecall.toFixed(2))  macro \(r.macroRecall.toFixed(2))  TV \(r.tv.toFixed(3))  ~raw \(r.agreeWithRaw.toFixed(2))  tokens \(r.medianTokens)/\(r.p95Tokens)  counts \(r.counts)").join("\n")
+  + "\nauthors counts on CAL: \(cats.toMap((c) -> c, (c) -> truth.values.filter((t) -> t == c).length))"
+  + "\n\n" + drift + "\n\n" + predictions + "\n\n" + selection
+
+/// Descriptive, per fact: does each variant's probability RANK the authors'
+/// fact (threshold-free)? Separates "no signal" from "signal, wrong cut".
+local function auc(pos: List<Float>, neg: List<Float>): Float =
+  if (pos.isEmpty || neg.isEmpty) 0.0 else
+  pos.map((x) -> neg.map((y) -> if (x > y) 1.0 else if (x == y) 0.5 else 0.0).fold(0.0, (a, b) -> a + b))
+    .fold(0.0, (a, b) -> a + b) / (pos.length * neg.length)
+local function isAgreed(t: String): Boolean = t == "A&I" || t == "AwI"
+local function isIntegrated(t: String): Boolean = t == "A&I" || t == "IWA"
+perFact: String = variantIds.map((v) ->
+  let (a = answers[v])
+  let (mean = (xs: List<Float>) -> if (xs.isEmpty) 0.0 else xs.fold(0.0, (s, x) -> s + x) / xs.length)
+  "\(v.padEnd(26, " ")) agreed AUC \(auc(cal.filter((r) -> isAgreed(truth[r])).map((r) -> a[r]!!.agreed), cal.filter((r) -> !isAgreed(truth[r])).map((r) -> a[r]!!.agreed)).toFixed(2))"
+  + " (mean P \(mean.apply(cal.map((r) -> a[r]!!.agreed)).toFixed(2)))"
+  + "   integrated AUC \(auc(cal.filter((r) -> isIntegrated(truth[r])).map((r) -> a[r]!!.integrated), cal.filter((r) -> !isIntegrated(truth[r])).map((r) -> a[r]!!.integrated)).toFixed(2))"
+  + " (mean P \(mean.apply(cal.map((r) -> a[r]!!.integrated)).toFixed(2)))").join("\n")
