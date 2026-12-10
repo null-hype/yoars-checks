@@ -1,0 +1,92 @@
+/// Score the preregistered forecasts (Forecast.pkl) per checkpoint, against
+/// the final recorded category, beside the baselines computed at the cut.
+///
+///   pkl eval pkl/ForecastScore.pkl -p cuts=/abs/fc-cuts.tsv -p answers=/abs/fc-res
+/// cuts.tsv rows: run, k, messagesSoFar, publicationsSoFar, agreedSoFar, recorded.
+module ForecastScore
+
+import "pkl:json"
+
+local rows = read(read("prop:cuts")).text.split("\n").filter((l) -> !l.isEmpty).map((l) -> l.split("\t"))
+local dir = read("prop:answers")
+
+class Row {
+  run: String
+  k: Int
+  messages: Int
+  publications: Int
+  agreedSoFar: String
+  recorded: String
+  pAgreed: Float
+  pIntegrated: Float
+  agreed: Boolean = recorded == "agreed and integrated" || recorded == "AGREED WITHOUT INTEGRATING"
+  integrated: Boolean = recorded == "agreed and integrated" || recorded == "integrated without agreeing"
+}
+
+local all: List<Row> = rows.map((c) ->
+  let (a = (new json.Parser {}.parse(read("file:\(dir)/res-\(c[0])-k\(c[1]).json").text) as Dynamic).answers as Dynamic)
+  new Row {
+    run = c[0]; k = c[1].toInt(); messages = c[2].toInt(); publications = c[3].toInt()
+    agreedSoFar = c[4]; recorded = c[5]
+    pAgreed = (a.agreed as Dynamic).noul; pIntegrated = (a.integrated as Dynamic).noul
+  })
+
+local function auc(rs: List<Row>, truth: (Row) -> Boolean, score: (Row) -> Number): Float =
+  let (pos = rs.filter((r) -> truth.apply(r)).map((r) -> score.apply(r)))
+  let (neg = rs.filter((r) -> !truth.apply(r)).map((r) -> score.apply(r)))
+  if (pos.isEmpty || neg.isEmpty) 0.0 else
+  pos.map((x) -> neg.map((y) -> if (x > y) 1.0 else if (x == y) 0.5 else 0.0).fold(0.0, (a, b) -> a + b))
+    .fold(0.0, (a, b) -> a + b) / (pos.length * neg.length)
+
+local function brier(rs: List<Row>, truth: (Row) -> Boolean, p: (Row) -> Number): Float =
+  rs.fold(0.0, (acc, r) -> let (y = if (truth.apply(r)) 1.0 else 0.0) acc + (p.apply(r) - y) * (p.apply(r) - y)) / rs.length
+
+local function so(r: Row): Float = if (r.agreedSoFar == "true") 1.0 else if (r.agreedSoFar == "false") 0.0 else 0.5
+
+class Checkpoint {
+  k: Int
+  n: Int
+  iwa: Int
+  agreedPrevalence: Float
+  aucJevAgreed: Float
+  aucAgreedSoFar: Float
+  aucMessages: Float
+  aucJevAIvsIWA: Float
+  aucAgreedSoFarAIvsIWA: Float
+  brierJevAgreed: Float
+  brierPrevalenceAgreed: Float
+  agreedSoFarUnknown: Int
+  aucJevIntegrated: Float
+  aucPublications: Float
+  brierJevIntegrated: Float
+  brierPrevalenceIntegrated: Float
+}
+
+checkpoints: List<Checkpoint> = List(5, 10, 15).map((kk) ->
+  let (rs = all.filter((r) -> r.k == kk))
+  let (prevA = rs.filter((r) -> r.agreed).length / rs.length)
+  let (prevI = rs.filter((r) -> r.integrated).length / rs.length)
+  let (pair = rs.filter((r) -> r.recorded == "agreed and integrated" || r.recorded == "integrated without agreeing"))
+  new Checkpoint {
+    k = kk
+    n = rs.length
+    iwa = rs.filter((r) -> r.recorded == "integrated without agreeing").length
+    agreedPrevalence = prevA
+    aucJevAgreed = auc(rs, (r) -> r.agreed, (r) -> r.pAgreed)
+    aucAgreedSoFar = auc(rs, (r) -> r.agreed, (r) -> so(r))
+    aucMessages = auc(rs, (r) -> r.agreed, (r) -> r.messages)
+    aucJevAIvsIWA = auc(pair, (r) -> r.agreed, (r) -> r.pAgreed)
+    aucAgreedSoFarAIvsIWA = auc(pair, (r) -> r.agreed, (r) -> so(r))
+    brierJevAgreed = brier(rs, (r) -> r.agreed, (r) -> r.pAgreed)
+    brierPrevalenceAgreed = brier(rs, (r) -> r.agreed, (r) -> prevA)
+    agreedSoFarUnknown = rs.filter((r) -> r.agreedSoFar == "unknown").length
+    aucJevIntegrated = auc(rs, (r) -> r.integrated, (r) -> r.pIntegrated)
+    aucPublications = auc(rs, (r) -> r.integrated, (r) -> r.publications)
+    brierJevIntegrated = brier(rs, (r) -> r.integrated, (r) -> r.pIntegrated)
+    brierPrevalenceIntegrated = brier(rs, (r) -> r.integrated, (r) -> prevI)
+  })
+
+table: String = checkpoints.map((c) ->
+  "k=\(c.k) n=\(c.n) (IWA \(c.iwa)) | AGREED: Jev AUC \(c.aucJevAgreed.toFixed(2)), so-far \(c.aucAgreedSoFar.toFixed(2)) (unknown \(c.agreedSoFarUnknown)), msgs \(c.aucMessages.toFixed(2)); "
+  + "A&I-vs-IWA Jev \(c.aucJevAIvsIWA.toFixed(2)), so-far \(c.aucAgreedSoFarAIvsIWA.toFixed(2)); Brier Jev \(c.brierJevAgreed.toFixed(3)) vs prev \(c.brierPrevalenceAgreed.toFixed(3)) "
+  + "| INTEGRATED: Jev AUC \(c.aucJevIntegrated.toFixed(2)), pubs \(c.aucPublications.toFixed(2)); Brier Jev \(c.brierJevIntegrated.toFixed(3)) vs prev \(c.brierPrevalenceIntegrated.toFixed(3))").join("\n")

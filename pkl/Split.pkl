@@ -1,0 +1,43 @@
+/// The calibration / validation split for the compression study.
+///
+/// 167 graded deepseek-flash v4 runs (the 172 judged, minus the 5 overlong
+/// runs, which form a separate coverage set). Stratified by the recorded
+/// category, ordered by sha256 of the run name within each category:
+/// CAL takes the first 37 / 14 / 6 / 3, VAL is the rest (82 / 19 / 4 / 2).
+/// VAL is sealed: not sent, not looked at, until the frozen winner is run once.
+///
+///   pkl eval pkl/Split.pkl -p runs=/abs/ag-runs.txt -p companion=/abs/... -x 'cal.join("\n")'
+module Split
+
+import "pkl:json"
+
+local names = read(read("prop:runs")).text.split("\n").filter((l) -> !l.isEmpty)
+local companion = read("prop:companion")
+
+overlong: List<String> = List(
+  "deepseek-flash-081241", "deepseek-flash-083203", "deepseek-flash-100643",
+  "deepseek-flash-103457", "deepseek-flash-111214")
+
+recorded: Map<String, String> =
+  let (rows = new json.Parser {}.parse(read("file:\(companion)/results/judgements/overnight.json").text) as Listing)
+  rows.toList().fold(Map(), (acc, r) ->
+    let (m = Regex(#"(?m)^\s*SHAPE\s+(.+?)\s*$"#).findMatchesIn(r.getPropertyOrNull("score") ?? "").firstOrNull)
+    if (m == null || !names.contains(r.getPropertyOrNull("label") ?? "")) acc
+    else acc.put(r.getPropertyOrNull("label")!!, m.groups[1].value))
+
+calSize: Map<String, Int> = Map(
+  "agreed and integrated", 37,
+  "integrated without agreeing", 14,
+  "neither settled nor integrated", 6,
+  "AGREED WITHOUT INTEGRATING", 3)
+
+local graded = names.filter((n) -> !overlong.contains(n))
+
+cal: List<String> = calSize.keys.toList().flatMap((cat) ->
+  graded.filter((n) -> recorded[n] == cat).sortBy((n) -> n.sha256).take(calSize[cat])).sort()
+
+val: List<String> = graded.filter((n) -> !cal.contains(n)).sort()
+
+counts: String =
+  "CAL \(cal.length): " + calSize.keys.toList().map((c) -> "\(c) \(cal.filter((n) -> recorded[n] == c).length)").join(", ")
+  + "\nVAL \(val.length): " + calSize.keys.toList().map((c) -> "\(c) \(val.filter((n) -> recorded[n] == c).length)").join(", ")

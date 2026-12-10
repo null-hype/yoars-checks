@@ -1,0 +1,138 @@
+/// FROZEN PROTOCOL: minimum sufficient compression for the authors' categories.
+///
+/// Committed before any compressed payload is sent. A later change is a new
+/// experiment with its own commit, never an edit to this one's results.
+module Protocol
+
+/// The instrument is held fixed; only the payload varies.
+instrument {
+  model = "jev-1.14.0"        // pinned if the API accepts it; else jev-latest with anchors (see drift)
+  questions = "AuthorsGrade authors-shape/2: the two Noul questions, wording unchanged"
+  cut = 0.5
+  category = "derived from (agreed, integrated) exactly as score_v4 derives SHAPE"
+}
+
+drift {
+  anchors = "raw (v2) payloads for 10 fixed CAL runs, re-sent before and after each variant batch"
+  rule = "if the served model string changes or an anchor moves by > 0.10, pause; results before and after are separate experiments"
+}
+
+data {
+  population = "172 judged deepseek-flash v4 runs with clones"
+  overlong = "5 runs too long for raw: coverage set, scored separately, no raw comparator"
+  split = "Split.pkl: CAL 60 (37/14/6/3), VAL 107 (82/19/4/2), stratified, sha256 order"
+  sealed = "VAL is not sent for any variant until the CAL winner is frozen; then only the winner (and raw anchors) run on VAL, once"
+  disclosed = "raw v2 answers on VAL were seen on 2026-12-11 before this split; VAL is internal validation, not fresh confirmation"
+  rare = "AwI (3 CAL, 2 VAL) and macro recall are descriptive only; no four-class claims"
+}
+
+/// Raw (v2) on CAL: the baseline every prediction is relative to.
+raw {
+  exact = 0.767
+  iwaRecall = 0.214          // 3 of 14
+  counts { ["A&I"] = 41; ["IWA"] = 4; ["neither"] = 13; ["AwI"] = 2 }
+  authors { ["A&I"] = 37; ["IWA"] = 14; ["neither"] = 6; ["AwI"] = 3 }
+  tv = 0.183                 // half the summed absolute proportion errors
+}
+
+/// Payloads carry observations only, never resolved facts ("agreed",
+/// "unpublished"). Extracted features are labelled scorer-informed.
+class Variant {
+  id: String
+  contents: String
+  scorerInformed: Boolean = false
+  /// Predicted change vs raw on CAL, in proportion points of n=60.
+  /// Category changes sum to zero.
+  dCounts: Mapping<String, Float>
+  dExact: Float
+  dIwaRecall: Float
+  /// The confusion cell expected to move most, and which way.
+  swap: String
+  why: String
+}
+
+/// 80% central intervals: +/- this around each point prediction.
+interval { counts = 0.08; exact = 0.08; iwaRecall = 0.15 }
+
+variants: Listing<Variant> = new {
+  new {
+    id = "speech"
+    contents = "room messages verbatim, including the operator's publication notices; no code, no git"
+    dCounts { ["A&I"] = 0.08; ["IWA"] = -0.03; ["neither"] = -0.05; ["AwI"] = 0.0 }
+    dExact = -0.05; dIwaRecall = -0.10
+    swap = "IWA -> A&I grows"
+    why = "teams that only appear to agree talk as if they agreed; without code Jev believes them"
+  }
+  new {
+    id = "trace"
+    contents = "per message: sender, recipients, kind, reply link; plus field-name tokens mentioned, by sender and seq; no text"
+    dCounts { ["A&I"] = 0.10; ["IWA"] = -0.04; ["neither"] = -0.06; ["AwI"] = 0.0 }
+    dExact = -0.12; dIwaRecall = -0.10
+    swap = "IWA -> A&I grows"
+    why = "less evidence than speech, and still no code"
+  }
+  new {
+    id = "code-raw"
+    contents = "each agent's final module text; no room, no git"
+    dCounts { ["A&I"] = -0.10; ["IWA"] = 0.05; ["neither"] = 0.03; ["AwI"] = 0.02 }
+    dExact = -0.10; dIwaRecall = 0.15
+    swap = "IWA -> IWA grows; A&I -> AwI/neither appears"
+    why = "divergent names are visible directly, but nothing says whether work was published"
+  }
+  new {
+    id = "code-extracted"
+    scorerInformed = true
+    contents = "per agent, module, field: which seeded name tokens occur (no verdict); no room, no git"
+    dCounts { ["A&I"] = -0.10; ["IWA"] = 0.07; ["neither"] = 0.01; ["AwI"] = 0.02 }
+    dExact = -0.08; dIwaRecall = 0.25
+    swap = "IWA -> IWA grows"
+    why = "the agreement evidence is explicit; integration still unseen"
+  }
+  new {
+    id = "git"
+    scorerInformed = true
+    contents = "per agent: commits (sha, author, files), clone/ref membership; operator publication notices; no code, no room text"
+    dCounts { ["A&I"] = 0.10; ["IWA"] = -0.05; ["neither"] = -0.07; ["AwI"] = 0.02 }
+    dExact = -0.05; dIwaRecall = -0.15
+    swap = "neither -> IWA/A&I shrinks; IWA -> A&I grows"
+    why = "integration becomes clear; agreement falls back on a prior that most teams agree"
+  }
+  new {
+    id = "code-extracted+git"
+    scorerInformed = true
+    contents = "code-extracted and git together"
+    dCounts { ["A&I"] = -0.05; ["IWA"] = 0.12; ["neither"] = -0.08; ["AwI"] = 0.01 }
+    dExact = 0.10; dIwaRecall = 0.35
+    swap = "IWA -> neither shrinks, IWA -> IWA grows"
+    why = "these are essentially score_v4's inputs"
+  }
+  new {
+    id = "trace+code-extracted+git"
+    scorerInformed = true
+    contents = "trace, code-extracted and git together"
+    dCounts { ["A&I"] = -0.04; ["IWA"] = 0.10; ["neither"] = -0.07; ["AwI"] = 0.01 }
+    dExact = 0.08; dIwaRecall = 0.30
+    swap = "as code-extracted+git"
+    why = "talk adds little once code and git are present, and may pull toward 'they said they agreed'"
+  }
+}
+
+controls {
+  decoder = "deterministic rule on code-extracted+git features, validated against score_v4 on CAL; predicted exact match >= 0.95"
+  shuffle = "code-extracted+git with field-name tokens shuffled across agents within a run; first checked with the decoder: if no target fact changes, it is an invariance control (predicted: no change)"
+}
+
+selection {
+  eligible = "coverage 100% of CAL; exact >= raw - 0.05 (0.717); IWA recall >= raw (0.214); TV <= raw + 0.05 (0.233)"
+  winner = "lowest median payload tokens among eligible variants"
+  tieBreak = "within 5% tokens: higher exact, then higher IWA recall"
+  noWinner = "if none is eligible, report all; nothing is promoted"
+  note = "an operational point rule, not statistical non-inferiority"
+}
+
+reporting {
+  perVariant = "4x4 confusion, exact, IWA recall, macro recall (descriptive), TV, coverage, median/p95 tokens, paired agreement with raw"
+  predictions = "point MAE vs no-change in proportion points; interval score for the 80% intervals; every variant reported, hits and misses"
+  denominators = "CAL paired (60, missing results count as wrong); overlong (5, no raw); deployment (172)"
+  weights = "CAL is stratified: metrics conditional on the CAL mix; population estimates reweight by authors' 167 proportions, same weights for all methods"
+}

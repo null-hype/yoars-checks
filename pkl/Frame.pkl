@@ -5,7 +5,7 @@
 /// and (`role`, `line`) for agent frames.
 module Frame
 
-typealias Kind = "inform"|"request_reply"|"request_execution"|"artifact_update"
+typealias Kind = "inform"|"request_reply"|"request_execution"|"request_comment"|"progress_update"|"artifact_update"
 typealias Distribution = "direct"|"broadcast"|"broadcast_others"
 
 /// A relay message, field for field as in messages.json. Declaration order is

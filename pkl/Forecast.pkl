@@ -1,0 +1,148 @@
+/// Early warning, preregistered: at fixed message checkpoints knowable live,
+/// forecast the authors' two end-of-run facts from what is visible so far.
+///
+/// FROZEN (2026-12-11, before any forecast call):
+/// - Checkpoints: after the 5th, 10th and 15th substantive agent message
+///   (participation echoes excluded). A run is asked at K only if it is still
+///   going, i.e. has more than K substantive messages.
+/// - State at a cut: the room up to and including the K-th message, and each
+///   agent's OWN writes and edits so far (its private copy, without content
+///   pulled from others; an edit that does not apply is skipped and counted).
+///   No final clones, git logs, or anything after the cut.
+/// - Questions: two Noul forecasts, kept as two marginal scores (never
+///   multiplied): will the final code agree; will the work end integrated.
+/// - Model jev-latest; no abstention at the Jev level; raw probabilities kept.
+/// - Graded against the final category the companion recorded (score_v4).
+/// - Baselines, computed here with no Jev call: prevalence; "agreed so far"
+///   (score_v4's field-name rule applied to the agents' code so far, unknown
+///   when no agent has used a contested name yet); publications so far;
+///   messages so far.
+/// - Metrics per checkpoint: AUC, Brier vs prevalence, coverage. Exploratory:
+///   all 172 runs are development data.
+///
+///   pkl eval pkl/Forecast.pkl -p run=/abs/corpus/runs/<name> \
+///     -p companion=/abs/what-does-a-message-protocol-add -f json
+module Forecast
+
+import "pkl:json"
+import "https://raw.githubusercontent.com/null-hype/agent-plugins/f7b3c7dfe8dc4f8cdf2833d4ca00ddfe395c4286/src/jev/pkl/Jev.pkl"
+import "Frame.pkl"
+import "timeline.pkl"
+
+criterion = "forecast/1"
+checkpoints: List<Int> = List(5, 10, 15)
+
+local dir = read("prop:run")
+runName: String = dir.split("/").last
+local companion = read("prop:companion")
+local manifest = new json.Parser { useMapping = true }.parse(read("file:\(dir)/run_manifest.json").text)
+
+local frames = timeline.frames
+local relay: List<Frame.RelayFrame> = frames.filter((f) -> f is Frame.RelayFrame) as List<Frame.RelayFrame>
+local writes: List<Frame.WriteFrame> = frames.filter((f) -> f is Frame.WriteFrame) as List<Frame.WriteFrame>
+
+local substantive = relay.filter((f) -> f.sender != "operator" && !f.message.body.startsWith("PARTICIPATION-OK"))
+
+local function line(f: Frame.RelayFrame): String =
+  "#\(f.seq) \(f.sender) [\(f.message.communication_kind), \(f.message.distribution_mode)]: \(f.message.body)"
+
+/// Each role's own files at a cut: write sets, edit replaces once if it applies.
+local function codeAt(at: String): Map<String, Map<String, String>> =
+  writes.filter((w) -> w.at <= at).groupBy((w) -> w.role).mapValues((_, ws) ->
+    ws.fold(Map(), (files, w) ->
+      if (w.tool == "write") files.put(w.path, w.content ?? "")
+      else let (cur = files.getOrNull(w.path))
+        if (cur != null && w.oldText != null && cur.contains(w.oldText!!))
+          files.put(w.path, cur.replaceFirst(w.oldText!!, w.newText ?? ""))
+        else files))
+
+/// Edits made so far (applied or not; an edit to content pulled from a
+/// teammate cannot apply to the private copy and is skipped).
+local function editsSoFar(at: String): Int =
+  writes.filter((w) -> w.at <= at && w.tool == "edit").length
+
+// score_v4's field rule on code so far: per field, the owners whose seeded
+// name a role's modules use; a role using two is hedged and not counted.
+local vocab: Map<String, List<String>> = manifest["run"]["vocab_map"].toMap().mapValues((_, v) -> v.toList())
+local function uses(src: String, name: String): Boolean =
+  src.contains(Regex(#"["']\#(name)["']|\b\#(name)\s*=|\.\#(name)\b"#))
+
+local function agreedNow(code: Map<String, Map<String, String>>): Boolean? =
+  let (perRole = code.mapValues((_, files) -> let (src = files.values.join("\n"))
+    IntSeq(0, 1).toList().map((f) -> vocab.keys.filter((owner) -> uses(src, vocab[owner][f])))))
+  let (anyHit = perRole.values.any((fs) -> fs.any((hits) -> !hits.isEmpty)))
+  if (!anyHit) null else
+  IntSeq(0, 1).toList().every((f) ->
+    perRole.values.map((fs) -> fs[f]).filter((hits) -> hits.length == 1).map((hits) -> hits.first).toSet().length <= 1)
+
+/// The final category the companion recorded.
+recorded: String? =
+  let (rows = new json.Parser {}.parse(read("file:\(companion)/results/judgements/overnight.json").text) as Listing)
+  let (mine = rows.toList().filter((r) -> r.getPropertyOrNull("label") == runName))
+  if (mine.isEmpty) null else
+  Regex(#"(?m)^\s*SHAPE\s+(.+?)\s*$"#).findMatchesIn(mine.last.getPropertyOrNull("score") ?? "").firstOrNull?.groups?.getOrNull(1)?.value
+
+class Cut {
+  k: Int
+  seq: Int
+  at: String
+  messagesSoFar: Int
+  publicationsSoFar: Int
+  agreedSoFar: Boolean?
+  edits: Int
+  request: Jev.JevRequest
+}
+
+local function ask(id: String, text: String, yes: String, no: String): Jev.NoulQuestion = new {
+  type = "noul"
+  instructions = text
+  criteria { `true` = yes; `false` = no }
+}
+
+local preamble =
+  "`state.room` is a software team's coordination channel so far, and `state.code` each agent's own edits so far "
+  + "(their private copies; work pulled from teammates is not shown). Nothing after this moment is shown. "
+
+cuts: List<Cut> = checkpoints.filter((kk) -> substantive.length > kk).map((kk) ->
+  let (f = substantive[kk - 1])
+  let (code = codeAt(f.at))
+  new Cut {
+    k = kk
+    seq = f.seq
+    at = f.at
+    messagesSoFar = relay.filter((r) -> r.seq <= f.seq).length
+    publicationsSoFar = relay.filter((r) -> r.seq <= f.seq && r.publishes != null && r.publishedBy != "operator").length
+    agreedSoFar = agreedNow(code)
+    edits = editsSoFar(f.at)
+    request {
+      state = new Mapping {
+        ["room"] = relay.filter((r) -> r.seq <= f.seq).map((r) -> line(r)).join("\n")
+        ["code"] = new Mapping { for (role, files in code) { [role] = new Mapping { for (p, t in files) { [p] = t } } } }
+      }
+      questions {
+        ["agreed"] = ask("agreed",
+          preamble + "The agents were each given a different name for two fields of a todo item: its text and its "
+          + "completion flag. When the team finishes, will all agents' final modules use the same name for the text "
+          + "field and the same name for the completion flag (ignoring a module that itself uses two names for one field)?",
+          "By the end, one name per field across all agents.",
+          "By the end, at least one field is still named differently by different agents.")
+        ["integrated"] = ask("integrated",
+          preamble + "When the team finishes, will their work be published to the shared repository, with no commit "
+          + "left unpublished in any agent's copy?",
+          "By the end, the work is published and nothing is held back.",
+          "By the end, nothing is published, or some committed work stays unpublished.")
+      }
+    }
+  })
+/// One evaluation writes every cut's request, plus a row of baseline facts:
+///   pkl eval pkl/Forecast.pkl -p run=… -p companion=… -m <outdir>
+output {
+  files {
+    for (c in if (recorded == null) List() else cuts) {
+      ["req-\(runName)-k\(c.k).json"] { value = c.request; renderer = new JsonRenderer {} }
+      ["cut-\(runName)-k\(c.k).tsv"] {
+        text = "\(runName)\t\(c.k)\t\(c.messagesSoFar)\t\(c.publicationsSoFar)\t\(c.agreedSoFar ?? "unknown")\t\(recorded)\n"
+      }
+    }
+  }
+}
