@@ -1,0 +1,100 @@
+// One agent's session up to a cut, as `delta thread append` records (JSONL).
+//   pkl eval pkl/hydrate.pkl -p run=/abs/corpus/runs/<name> -p role=ui \
+//     -p cut=2026-08-25T23:29:40 [-p sequence=1 -p turn=2]
+// `sequence` and `turn` are the thread's next values (`delta thread status`).
+//
+// What the agent saw becomes user messages: its opening prompt, relay
+// deliveries, and harness interrupts. What it did becomes agent messages: its
+// text, plus one line per tool call (see `compressor`). Harness bookkeeping
+// the model never saw (custom entries) is left out.
+import "pkl:json"
+import "Delta.pkl"
+
+/// Bump when the tool-call summary changes; results under different
+/// compressors are not comparable.
+compressor = "tool-lines/1"
+
+local dir = read("prop:run")
+local role = read("prop:role")
+local cut = read?("prop:cut") ?? ""
+local startSeq = (read?("prop:sequence") ?? "1").toInt()
+local startTurn = (read?("prop:turn") ?? "1").toInt()
+
+local parser = new json.Parser { useMapping = true }
+local entries = read("file:\(dir)/session-\(role).jsonl").text.split("\n")
+  .filter((l) -> !l.isEmpty)
+  .map((l) -> parser.parse(l))
+  .filter((e) -> cut == "" || (e.getOrNull("timestamp") ?? "") < cut)
+
+local function textOf(c): String =
+  if (c is String) c
+  else if (c is Listing) c.toList().filter((p) -> p.getOrNull("type") == "text").map((p) -> p["text"]).join("")
+  else ""
+
+local function firstLine(s: String, n: Int): String =
+  let (l = s.split("\n").firstOrNull ?? "") if (l.length > n) l.take(n) + "…" else l
+
+// Tool results, by call id, for the one-line summaries.
+local results: Map<String, String> = entries
+  .filter((e) -> e["type"] == "message" && e["message"]["role"] == "toolResult")
+  .toMap((e) -> e["message"].getOrNull("toolCallId") ?? "", (e) ->
+    (if (e["message"].getOrNull("isError") == true) "error: " else "") + textOf(e["message"]["content"]))
+
+local function toolLine(p): String =
+  let (a = p["arguments"])
+  let (args =
+    if (p["name"] == "write") "\(a.getOrNull("path")) (\((a.getOrNull("content") ?? "").length) chars)"
+    else if (p["name"] == "edit") "\(a.getOrNull("path"))"
+    else if (p["name"] == "bash") firstLine(a.getOrNull("command") ?? "", 160)
+    else if (a.getOrNull("body") != null) "\(a.getOrNull("to_handle") ?? "channel"): \(a["body"])"
+    else firstLine(new JsonRenderer { indent = "" }.renderValue(a), 160))
+  "→ \(p["name"]) \(args) ⇒ \(firstLine(results.getOrNull(p["id"]) ?? "(no result)", 160))"
+
+// Each entry the model saw, as ("user" | "agent", text).
+local seen: List<Pair<String, String>> = entries.map((e) ->
+  if (e["type"] == "message" && e["message"]["role"] == "user")
+    Pair("user", textOf(e["message"]["content"]))
+  else if (e["type"] == "custom_message")
+    Pair("user", textOf(e["content"]))
+  else if (e["type"] == "message" && e["message"]["role"] == "assistant")
+    let (c = e["message"]["content"])
+    let (parts = if (c is Listing) c.toList() else List())
+    Pair("agent", (
+      parts.filter((p) -> p["type"] == "text").map((p) -> p["text"]) +
+      parts.filter((p) -> p["type"] == "toolCall").map((p) -> toolLine(p))
+    ).join("\n"))
+  else null).filterNonNull() as List<Pair<String, String>>
+
+// Consecutive agent entries form one turn; a user entry opens the next.
+local turns: List<Pair<String, List<String>>> = seen.fold(List(), (acc, x) ->
+  if (x.first == "agent" && !acc.isEmpty && acc.last.first == "agent")
+    acc.dropLast(1).add(Pair("agent", acc.last.second.add(x.second)))
+  else acc.add(Pair(x.first, List(x.second))))
+
+local function records(i: Int, t: Pair<String, List<String>>, turn: Int): List<Delta.Update> =
+  if (t.first == "user") List(new Delta.UserMessage {
+    messageId = "\(role)-u\(i)"
+    content { new { text = t.second.join("\n\n") } }
+  })
+  else List(
+    new Delta.StateUpdate { state = "running" },
+    new Delta.AgentMessage {
+      messageId = "\(role)-a\(i)"
+      content { new { text = t.second.filter((s) -> !s.isEmpty).join("\n\n") } }
+    },
+    new Delta.StateUpdate { state = "idle" })
+
+// Turn numbers advance on each agent turn.
+local updates: List<Pair<Int?, Delta.Update>> = turns.mapIndexed((i, t) ->
+  let (turn = startTurn + turns.take(i + 1).filter((x) -> x.first == "agent").length - 1)
+  records(i, t, turn).map((u) -> Pair(if (t.first == "agent") turn else null, u))).flatten()
+
+hidden recordList: List<Delta.Record> = updates.mapIndexed((i, p) -> new Delta.Record {
+  sequence = startSeq + i
+  turnSequence = p.first
+  update = p.second
+})
+
+output {
+  text = recordList.map((r) -> new JsonRenderer { indent = ""; omitNullProperties = true }.renderValue(r)).join("\n") + "\n"
+}

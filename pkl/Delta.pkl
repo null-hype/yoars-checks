@@ -1,0 +1,38 @@
+/// Records for `delta thread append` (schema 1): ACP-style session updates.
+/// Delta's recording interface accepts these three; it does not accept tool
+/// calls, so a hydrated thread carries an agent's tool use as text.
+module Delta
+
+class Text {
+  fixed type = "text"
+  text: String
+}
+
+abstract class Update {
+  fixed sessionUpdate: String
+}
+
+class UserMessage extends Update {
+  fixed sessionUpdate = "user_message"
+  messageId: String
+  content: Listing<Text>
+}
+
+class AgentMessage extends Update {
+  fixed sessionUpdate = "agent_message"
+  messageId: String
+  content: Listing<Text>
+}
+
+class StateUpdate extends Update {
+  fixed sessionUpdate = "state_update"
+  state: "running"|"idle"
+}
+
+class Record {
+  fixed schemaVersion = 1
+  sequence: Int
+  /// Set on the records of an agent turn; a user message opens the turn.
+  turnSequence: Int?
+  update: Update
+}

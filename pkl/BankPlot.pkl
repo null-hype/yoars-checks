@@ -1,0 +1,186 @@
+/// Read a frozen-bank run: per row, the winning bank item, its margin, its
+/// lift over the empty room, how long the expectation has been unchanged,
+/// and the two baselines (oldest unanswered request's age, same-sender
+/// streak). Plus a placebo for the position positionTrace: the same cached scores,
+/// with the bank's source positions shuffled across items.
+///
+///   pkl eval pkl/BankPlot.pkl -p corpus=… -p answers=/abs/bank \
+///     -p target=deepseek-flash-232735 -p verdict="…" > plot.svg
+///   pkl eval pkl/BankPlot.pkl … -x 'summary'
+/// No thresholds are claimed: margins are shown raw.
+module BankPlot
+
+import "https://raw.githubusercontent.com/null-hype/agent-plugins/f7b3c7dfe8dc4f8cdf2833d4ca00ddfe395c4286/src/jev/pkl/Jev.pkl"
+import "pkl:math"
+import "Bank.pkl"
+
+local dir = read("prop:answers")
+local target = read("prop:target")
+local verdict = read?("prop:verdict") ?? ""
+
+local items = Bank.items
+local order = items.sortBy((i) -> i.median)
+local fs = Bank.frames[target]
+local reqs = Bank.rows[target]
+local n = fs.length
+local permutations = 200
+
+local function load(file: String, req: Jev.JevRequest): Map<String, Number> =
+  Jev.responseFromJson(read("file:\(dir)/\(file)").text,
+    new JsonRenderer {}.renderValue(req.questions.keys.toList()), "jev-latest")
+    .answers.toMap().mapValues((_, a) -> a.noul)
+
+local emptyScores: Map<String, Number> = load("res-empty.json", Bank.empty)
+local scores: List<Map<String, Number>> = IntSeq(1, n).toList().map((r) -> load("res-\(target)-\(r).json", reqs[r - 1]))
+
+local function ranked(s: Map<String, Number>): List<String> = items.map((i) -> i.id).sortWith((a, b) -> s[a] > s[b])
+local winners: List<String> = scores.map((s) -> ranked(s).first)
+local positionOf: Map<String, Float> = items.toMap((i) -> i.id, (i) -> i.median)
+
+local function oldestRequestAge(r: Int): Int =
+  let (prior = fs.take(r - 1))
+  let (unanswered = prior.filter((f) -> f.kind.startsWith("request_") && !prior.any((g) -> g.replyTo == f.key)))
+  if (unanswered.isEmpty) 0 else (r - 1) - unanswered.first.index
+
+local function streakOf(r: Int): Int =
+  if (r == 1) 0 else
+  let (prior = fs.take(r - 1))
+  prior.reverse().takeWhile((f) -> f.sender == prior.last.sender).length
+
+local unchangedRuns: List<Int> = winners.foldIndexed(List(), (i, acc, w) ->
+  acc.add(if (i > 0 && winners[i - 1] == w) acc.last + 1 else 1))
+
+class Row {
+  index: Int
+  before: String
+  winner: String
+  winnerPosition: Float
+  margin: Float
+  lift: Float
+  unchanged: Int
+  pendingAge: Int
+  senderStreak: Int
+}
+
+rows: List<Row> = IntSeq(1, n).toList().map((r) ->
+  let (s = scores[r - 1])
+  let (rk = ranked(s))
+  new Row {
+    index = r
+    before = "\(fs[r - 1].sender) #\(fs[r - 1].seq)"
+    winner = rk[0]
+    winnerPosition = positionOf[rk[0]]
+    margin = s[rk[0]] - s[rk[1]]
+    lift = s[rk[0]] - emptyScores[rk[0]]
+    unchanged = unchangedRuns[r - 1]
+    pendingAge = oldestRequestAge(r)
+    senderStreak = streakOf(r)
+  })
+
+local function corr(xs: List<Number>, ys: List<Number>): Float =
+  let (mx = xs.fold(0.0, (a, b) -> a + b) / xs.length)
+  let (my = ys.fold(0.0, (a, b) -> a + b) / ys.length)
+  let (sxy = xs.zip(ys).fold(0.0, (a, p) -> a + (p.first - mx) * (p.second - my)))
+  let (sxx = xs.fold(0.0, (a, x) -> a + (x - mx) * (x - mx)))
+  let (syy = ys.fold(0.0, (a, y) -> a + (y - my) * (y - my)))
+  if (sxx == 0.0 || syy == 0.0) 0.0 else sxy / math.sqrt(sxx * syy)
+
+local idx: List<Number> = IntSeq(1, n).toList()
+
+/// Does the winner's source position move with time? Pearson r over rows.
+positionTrace: Float = corr(idx, winners.map((w) -> positionOf[w]))
+
+/// The same statistic with the 16 position labels shuffled across items,
+/// on the same scores and winners: how often chance does as well.
+placeboP: Float =
+  let (labels = items.map((i) -> i.median))
+  let (beats = IntSeq(1, permutations).toList().filter((k) ->
+    let (perm = items.sortBy((i) -> "\(k)/\(i.id)".sha256))
+    let (shuffled = perm.mapIndexed((j, i) -> Pair(i.id, labels[j])).toMap((p) -> p.first, (p) -> p.second))
+    corr(idx, winners.map((w) -> shuffled[w])) >= positionTrace).length)
+  (beats + 1) / (permutations + 1)
+
+emptyWinner: String = ranked(emptyScores).first
+distinctWinners: Int = winners.toSet().length
+longestUnchanged: Int = unchangedRuns.max
+
+summary: String =
+  "\(target) (\(verdict)): \(n) rows, \(distinctWinners) distinct winners, longest unchanged \(longestUnchanged); "
+  + "empty-room winner \(emptyWinner); position trace r=\(positionTrace.toFixed(2)), placebo p=\(placeboP.toFixed(3))\n"
+  + rows.map((x) -> "  row \(x.index) before \(x.before): \(x.winner) pos=\(x.winnerPosition.toFixed(2)) "
+    + "margin=\(x.margin.toFixed(2)) lift=\(x.lift.toFixed(2)) unchanged=\(x.unchanged) "
+    + "pendingAge=\(x.pendingAge) senderStreak=\(x.senderStreak)").join("\n")
+
+// SVG: columns are the bank, sorted by position in the example's source run.
+local px = 30
+local left = 130
+local top = 120
+local width = left + order.length * px + 330
+local height = top + (n + 1) * px + 70
+
+local function shade(x: Number): String =
+  let (g = (255.0 - x * 235.0).round().toInt()) "rgb(\(g),\(g),\((255.0 - x * 140.0).round().toInt()))"
+local function ink(x: Number): String = if (x > 0.55) "white" else "rgb(68,68,68)"
+local function box(win: Boolean): String = if (win) " stroke=\"rgb(192,57,43)\" stroke-width=\"2\"" else ""
+local function pct(x: Number): Int = (x * 100.0).round().toInt()
+
+local function cells(y: Int, s: Map<String, Number>, win: String): List<String> =
+  order.mapIndexed((c, it) ->
+    #"<rect x="\#(left + c * px)" y="\#(y)" width="\#(px - 2)" height="\#(px - 2)" fill="\#(shade(s[it.id]))"\#(box(it.id == win))/>"#
+    + #"<text x="\#(left + c * px + 14)" y="\#(y + 18)" font-size="9" text-anchor="middle" fill="\#(ink(s[it.id]))">\#(pct(s[it.id]))</text>"#)
+
+output {
+  text = (List(
+    #"<svg xmlns="http://www.w3.org/2000/svg" width="\#(width)" height="\#(height)" font-family="Helvetica, Arial, sans-serif">"#,
+    #"<rect width="100%" height="100%" fill="rgb(251,250,247)"/>"#,
+    #"<text x="12" y="22" font-size="14" fill="rgb(34,34,34)">\#(target) · \#(verdict)</text>"#,
+    #"<text x="12" y="40" font-size="11" fill="rgb(102,102,102)">columns: frozen bank, sorted by position in the example's source run (left early, right late) · red: row winner</text>"#,
+    #"<text x="\#(left + order.length * px + 10)" y="\#(top - 8)" font-size="9" fill="rgb(85,85,85)">margin  lift  same-for  req-age  streak</text>"#
+  ) + order.mapIndexed((c, it) ->
+    #"<text transform="translate(\#(left + c * px + 18),\#(top - 6)) rotate(-60)" font-size="9" fill="rgb(85,85,85)">\#(it.id) · \#(it.median.toFixed(2))</text>"#)
+    + List(#"<text x="\#(left - 6)" y="\#(top + 18)" font-size="9" text-anchor="end" fill="rgb(85,85,85)">empty room</text>"#)
+    + cells(top, emptyScores, emptyWinner)
+    + rows.flatMap((x) ->
+      let (y = top + x.index * px)
+      List(#"<text x="\#(left - 6)" y="\#(y + 18)" font-size="9" text-anchor="end" fill="rgb(85,85,85)">before \#(x.before)</text>"#)
+      + cells(y, scores[x.index - 1], x.winner)
+      + List(#"<text x="\#(left + order.length * px + 10)" y="\#(y + 18)" font-size="9" fill="rgb(34,34,34)" xml:space="preserve">\#(x.margin.toFixed(2))    \#(x.lift.toFixed(2))    \#(x.unchanged)         \#(x.pendingAge)          \#(x.senderStreak)</text>"#))
+    + List(
+      #"<text x="12" y="\#(height - 30)" font-size="11" fill="rgb(34,34,34)">position trace r = \#(positionTrace.toFixed(2)) · placebo p = \#(placeboP.toFixed(3)) · longest unchanged expectation \#(longestUnchanged) rows · \#(distinctWinners) distinct winners</text>"#,
+      "</svg>")).join("\n")
+}
+
+// ---- Centroid readout (descriptive location shift, not a latent phase) ----
+
+local xs: Map<String, Float> = items.toMap((i) -> i.id, (i) -> i.median)
+
+local function centroidOf(s: Map<String, Number>, pos: Map<String, Float>, ids: List<String>): Float =
+  let (w = ids.fold(0.0, (a, id) -> a + s[id]))
+  ids.fold(0.0, (a, id) -> a + s[id] * pos[id]) / w
+
+local allIds = items.map((i) -> i.id)
+local function trendOf(pos: Map<String, Float>, ids: List<String>): Float =
+  corr(idx, scores.map((s) -> centroidOf(s, pos, ids)))
+
+/// Per row: score-weighted mean source position, minus the empty room's.
+centroidShift: List<Float> = scores.map((s) -> centroidOf(s, xs, allIds) - centroidOf(emptyScores, xs, allIds))
+/// Mean Noul score per row: low means nothing in the bank fits.
+meanRowScore: List<Float> = scores.map((s) -> allIds.fold(0.0, (a, id) -> a + s[id]) / allIds.length)
+/// Correlation of the centroid with elapsed substantive turns.
+centroidTrend: Float = trendOf(xs, allIds)
+/// The same trend with each bank item left out in turn.
+leaveOneOut: Map<String, Float> = allIds.toMap((id) -> id, (id) -> trendOf(xs, allIds.filter((j) -> j != id)))
+/// Position labels shuffled across items, scores and time series kept.
+centroidPlaceboP: Float =
+  let (labels = items.map((i) -> i.median))
+  let (beats = IntSeq(1, permutations).toList().filter((k) ->
+    let (perm = items.sortBy((i) -> "c\(k)/\(i.id)".sha256))
+    let (shuffled = perm.mapIndexed((j, i) -> Pair(i.id, labels[j])).toMap((p) -> p.first, (p) -> p.second))
+    trendOf(shuffled, allIds) >= centroidTrend).length)
+  (beats + 1) / (permutations + 1)
+
+centroidSummary: String =
+  "centroid shift by row: \(centroidShift.map((x) -> x.toFixed(2)).join(" "))\n"
+  + "mean row score:        \(meanRowScore.map((x) -> x.toFixed(2)).join(" "))\n"
+  + "centroid trend r=\(centroidTrend.toFixed(2)), placebo p=\(centroidPlaceboP.toFixed(3)), "
+  + "leave-one-item-out r from \(leaveOneOut.values.min.toFixed(2)) to \(leaveOneOut.values.max.toFixed(2))"

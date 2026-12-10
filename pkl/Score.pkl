@@ -1,0 +1,52 @@
+/// Score Jev's answers against a NextFrame preregistration.
+///
+///   pkl eval pkl/Score.pkl -p corpus=… -p run=… -p at=… \
+///     -p answers=/abs/res0.json,/abs/res1.json   (one file per level, in order)
+module Score
+
+import "https://raw.githubusercontent.com/null-hype/agent-plugins/f7b3c7dfe8dc4f8cdf2833d4ca00ddfe395c4286/src/jev/pkl/Question.pkl"
+import "https://raw.githubusercontent.com/null-hype/agent-plugins/f7b3c7dfe8dc4f8cdf2833d4ca00ddfe395c4286/src/jev/pkl/Jev.pkl"
+import "NextFrame.pkl"
+
+local files = read("prop:answers").split(",")
+local keys = NextFrame.key.toList()
+
+local responses: List<Jev.JevResponse> = files.mapIndexed((i, f) ->
+  Jev.responseFromJson(read("file:\(f)").text,
+    new JsonRenderer {}.renderValue(NextFrame.requests.toList()[i].questions.keys.toList()),
+    "jev-latest"))
+
+class Level {
+  level: Int
+  seq: Int
+  model: String
+  answer: String
+  /// Option ids, highest Jev probability first.
+  ranked: List<String>
+  scores: Map<String, Number>
+  realScore: Number
+  /// 1 is best.
+  realRank: Int
+  top1: Boolean = realRank == 1
+  outcomes: Map<String, Question.Outcome>
+  inRange: Int = outcomes.values.filter((o) -> o == "in-range").length
+}
+
+levels: List<Level> = keys.mapIndexed((i, key) ->
+  let (module_scores = responses[i].answers.toMap().mapValues((_, a) -> a.noul))
+  let (order = module_scores.entries.sortWith((a, b) -> a.value > b.value).map((e) -> e.key))
+  new Level {
+    level = key.level
+    seq = key.seq
+    model = responses[i].model
+    answer = key.answer
+    ranked = order
+    scores = module_scores
+    realScore = module_scores[key.answer]
+    realRank = module_scores.values.filter((v) -> v > module_scores[key.answer]).length + 1
+    outcomes = module_scores.map((id, v) -> Pair(id, Question.outcome(NextFrame.questions[id], v)))
+  })
+
+output {
+  renderer = new JsonRenderer {}
+}

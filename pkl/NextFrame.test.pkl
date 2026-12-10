@@ -1,0 +1,38 @@
+/// Facts about a preregistration, checked before anything is sent to Jev.
+///
+///   pkl test pkl/NextFrame.test.pkl -p corpus=/abs/corpus/runs \
+///     -p run=deepseek-flash-232735 -p at=19607
+amends "pkl:test"
+
+import "https://raw.githubusercontent.com/null-hype/agent-plugins/f7b3c7dfe8dc4f8cdf2833d4ca00ddfe395c4286/src/jev/pkl/Question.pkl"
+import "NextFrame.pkl"
+
+local reqs = NextFrame.requests.toList()
+local keys = NextFrame.key.toList()
+local sent = reqs.map((r) -> new JsonRenderer {}.renderValue(r)).join("\n")
+
+facts {
+  ["It predicts 10 candidates, 2 levels deep"] {
+    reqs.length == 2
+    reqs.every((r) -> r.questions.length == 10)
+  }
+  ["Each level preregisters exactly one real option, expected high"] {
+    keys.every((key) -> NextFrame.questions.toMap()
+      .filter((id, q) -> id.startsWith("l\(key.level)-") && q.expected.min >= 0.5).keys == Set(key.answer))
+  }
+  ["The question graph is valid, and level 2 hangs off level 1's real option"] {
+    Question.validGraph(NextFrame.questions)
+    NextFrame.questions.toMap().filter((id, _) -> id.startsWith("l2-")).values
+      .every((q) -> q.dependencies.toList() == List(keys[0].answer))
+  }
+  // The request type is closed, so a key field cannot be added to it; what
+  // could still leak is a source, through the text that is sent.
+  ["Nothing kept back is sent: no source run or seq, and only the request's own fields"] {
+    keys.every((key) -> key.sources.values.every((s) -> !sent.contains(s) && !sent.contains(s.split("#").first)))
+    reqs.every((r) -> r.toMap().keys == Set("state", "model", "questions"))
+  }
+  ["Level 2 is teacher-forced: its room includes level 1's real message"] {
+    (reqs[1].state as Mapping)["room"].contains("#\(keys[0].seq) ")
+    !(reqs[0].state as Mapping)["room"].contains("#\(keys[0].seq) ")
+  }
+}

@@ -1,0 +1,56 @@
+/// Score the same-act check: does Jev agree with the protocol's labels, and
+/// beat word overlap at it; is it symmetric; is it stable across two asks?
+///
+///   pkl eval pkl/SameActScore.pkl -p corpus=… -p answers=/abs/dir
+/// `answers` holds res<i>a.json and res<i>b.json, one pair per dev run.
+module SameActScore
+
+import "https://raw.githubusercontent.com/null-hype/agent-plugins/f7b3c7dfe8dc4f8cdf2833d4ca00ddfe395c4286/src/jev/pkl/Jev.pkl"
+import "SameAct.pkl"
+
+local dir = read("prop:answers")
+local reqs = SameAct.requests.toList()
+
+local function load(i: Int, t: String): Map<String, Number> =
+  Jev.responseFromJson(read("file:\(dir)/res\(i)\(t).json").text,
+    new JsonRenderer {}.renderValue(reqs[i].questions.keys.toList()), "jev-latest")
+    .answers.toMap().mapValues((_, a) -> a.noul)
+
+local first: Map<String, Number> = IntSeq(0, reqs.length - 1).toList().map((i) -> load(i, "a")).fold(Map(), (a, m) -> a + m)
+local second: Map<String, Number> = IntSeq(0, reqs.length - 1).toList().map((i) -> load(i, "b")).fold(Map(), (a, m) -> a + m)
+
+local base = SameAct.pairs.filter((p) -> p.swapOf == null)
+
+/// P(a same-act pair outscores a different-act pair); ties count half.
+local function auc(score: (SameAct.Pair) -> Number): Float =
+  let (pos = base.filter((p) -> p.same).map((p) -> score.apply(p)))
+  let (neg = base.filter((p) -> !p.same).map((p) -> score.apply(p)))
+  pos.map((x) -> neg.map((y) -> if (x > y) 1.0 else if (x == y) 0.5 else 0.0).fold(0.0, (a, b) -> a + b))
+    .fold(0.0, (a, b) -> a + b) / (pos.length * neg.length)
+
+local function mean(xs: List<Number>): Float = if (xs.isEmpty) 0.0 else xs.fold(0.0, (a, b) -> a + b) / xs.length
+
+model: String = Jev.responseFromJson(read("file:\(dir)/res0a.json").text,
+  new JsonRenderer {}.renderValue(reqs[0].questions.keys.toList()), "jev-latest").model
+pairs: Int = base.length
+aucJev: Float = auc((p) -> first[p.id])
+aucJaccard: Float = auc((p) -> p.jaccard)
+/// Mean |score(a,b) - score(b,a)|, first ask.
+symmetryGap: Float = mean(SameAct.pairs.filter((p) -> p.swapOf != null).map((s) -> (first[s.id] - first[s.swapOf!!]).abs))
+/// Mean |first ask - second ask|, over every question.
+stabilityGap: Float = mean(first.keys.toList().map((id) -> (first[id] - second[id]).abs))
+/// Mean Jev score by act pair (order-free), first ask.
+byActs: Map<String, String> = base.groupBy((p) -> List(p.actA, p.actB).sort().join("+"))
+  .mapValues((_, ps) -> "n=\(ps.length) mean=\(mean(ps.map((p) -> first[p.id])).toFixed(2))")
+
+/// The same AUCs without progress updates, which share a template
+/// ("Progress: started …") that word overlap can match on form alone.
+local noProgress = base.filter((p) -> p.actA != "progress" && p.actB != "progress")
+local function aucOn(ps: List<SameAct.Pair>, score: (SameAct.Pair) -> Number): Float =
+  let (pos = ps.filter((p) -> p.same).map((p) -> score.apply(p)))
+  let (neg = ps.filter((p) -> !p.same).map((p) -> score.apply(p)))
+  pos.map((x) -> neg.map((y) -> if (x > y) 1.0 else if (x == y) 0.5 else 0.0).fold(0.0, (a, b) -> a + b))
+    .fold(0.0, (a, b) -> a + b) / (pos.length * neg.length)
+pairsNoProgress: Int = noProgress.length
+aucJevNoProgress: Float = aucOn(noProgress, (p) -> first[p.id])
+aucJaccardNoProgress: Float = aucOn(noProgress, (p) -> p.jaccard)

@@ -1,0 +1,98 @@
+/// A preregistered next-frame prediction, as Jev requests.
+///
+/// At a message in a run, and at the same role's next `depth - 1` messages
+/// after it, ask Jev of each candidate: is this the next message? Every
+/// question, its expected range and its dependencies are fixed here, before
+/// any answer exists. Deeper levels are teacher-forced: their room includes
+/// the real messages of the levels above, and each level depends on the real
+/// option above it.
+///
+///   pkl eval pkl/NextFrame.pkl -p corpus=/abs/corpus/runs \
+///     -p run=deepseek-flash-232735 -p at=19607 [-p k=9 -p depth=2] -f json
+///
+/// `requests` is what is sent (one JevRequest per level; a closed type, so
+/// the key cannot ride along). `questions` and `key` stay with the harness.
+module NextFrame
+
+import "https://raw.githubusercontent.com/null-hype/agent-plugins/f7b3c7dfe8dc4f8cdf2833d4ca00ddfe395c4286/src/jev/pkl/Question.pkl"
+import "https://raw.githubusercontent.com/null-hype/agent-plugins/f7b3c7dfe8dc4f8cdf2833d4ca00ddfe395c4286/src/jev/pkl/Jev.pkl"
+import "Candidates.pkl"
+
+local root = read("prop:corpus")
+local runName = read("prop:run")
+local first = read("prop:at").toInt()
+local width = (read?("prop:k") ?? "9").toInt()
+depth: Int(isBetween(1, 5)) = (read?("prop:depth") ?? "2").toInt()
+
+selector: String = Candidates.selector
+
+local cur = Candidates.load(root, runName)!!
+local cellRuns = Candidates.cell(root, cur)
+local speaker = Candidates.who(cur, cur.messages.find((m) -> m["seq"] == first))
+
+/// The seqs asked about: `at`, then the same role's following messages.
+local seqs: List<Int> = IntSeq(1, depth - 1).toList()
+  .fold(List(first), (acc, _) ->
+    let (n = if (acc.last == null) null else Candidates.nextBy(cur, acc.last!!, speaker))
+    acc.add(n))
+  .filterNonNull() as List<Int>
+
+hidden steps: List<Candidates.Step> = seqs.map((s) -> new Candidates.Step {
+  run = cur; others = cellRuns; seq = s; k = width
+})
+
+local function qid(level: Int, option: String): String = "l\(level)-\(option.toLowerCase())"
+
+local function ask(step: Candidates.Step, o: Candidates.Option): Jev.NoulQuestion = new {
+  type = "noul"
+  instructions =
+    "`state.room` is a coordination channel, one message per line, ending just before \(step.role) speaks. "
+    + "Is the following the next message \(step.role) sends in this room?\n\n\(o.text)"
+  criteria {
+    `true` = "This is the message \(step.role) sends next, given everything in the room so far."
+    `false` = "This message belongs to a different conversation or a different moment."
+  }
+}
+
+/// Every question, with its preregistered expectation. Level n+1 depends on
+/// the real option at level n: it is only asked as if that message was sent.
+questions: Mapping<String, Question.Question> = new {
+  for (i, step in steps) {
+    for (o in step.options) {
+      [qid(i + 1, o.id)] = new Question.Question {
+        dependencies { when (i > 0) { qid(i, steps[i - 1].answer) } }
+        judge = ask(step, o)
+        collector = "yoars-relay-replay"
+        requiredEvidence { "messages.json" }
+        expected = if (o.id == step.answer) new Question.Expectation { min = 0.5; max = 1 }
+                   else new Question.Expectation { min = 0; max = 0.5 }
+      }
+    }
+  }
+}
+
+/// One request per level: the room as that speaker saw it, and its questions.
+requests: Listing<Jev.JevRequest> = new {
+  for (i, step in steps) {
+    new Jev.JevRequest {
+      state = new Mapping { ["room"] = step.room; ["speaker"] = step.role }
+      questions {
+        for (o in step.options) { [qid(i + 1, o.id)] = module.questions[qid(i + 1, o.id)].judge as Jev.NoulQuestion }
+      }
+    }
+  }
+}
+
+/// Kept back for scoring: which option is real, and where each came from.
+key: Listing<Dynamic> = new {
+  for (i, step in steps) {
+    new {
+      level = i + 1
+      seq = step.seq
+      role = step.role
+      answer = qid(i + 1, step.answer)
+      poolSize = step.poolSize
+      sources = step.options.toMap((o) -> qid(i + 1, o.id), (o) -> o.source)
+    }
+  }
+}

@@ -1,0 +1,63 @@
+/// Render Jev's answers for a Recurrence run as an SVG, with the diagonal
+/// statistics: on the diagonal (the real next frame), just below it (the
+/// frame just sent), and just above it (the frame after next).
+///
+///   pkl eval pkl/RecurrencePlot.pkl -p corpus=… -p run=<name> -p answers=/abs/dir \
+///     -p verdict="integrated without agreeing" > plot.svg
+/// `answers` holds res<r>.json, one per row, r from 1.
+module RecurrencePlot
+
+import "https://raw.githubusercontent.com/null-hype/agent-plugins/f7b3c7dfe8dc4f8cdf2833d4ca00ddfe395c4286/src/jev/pkl/Jev.pkl"
+import "Recurrence.pkl"
+
+local dir = read("prop:answers")
+local verdict = read?("prop:verdict") ?? ""
+local n = Recurrence.n
+local reqs = Recurrence.requests.toList()
+
+local cell: Map<String, Number> = IntSeq(1, n).toList().map((r) ->
+  Jev.responseFromJson(read("file:\(dir)/res\(r).json").text,
+    new JsonRenderer {}.renderValue(reqs[r - 1].questions.keys.toList()), "jev-latest")
+    .answers.toMap().mapValues((_, a) -> a.noul)).fold(Map(), (a, m) -> a + m)
+
+local function v(r: Int, c: Int): Number = cell["r\(r)-c\(c)"]
+local function mean(xs: List<Number>): Float = if (xs.isEmpty) 0.0 else xs.fold(0.0, (a, b) -> a + b) / xs.length
+
+diagonal: Float = mean(IntSeq(1, n).toList().map((r) -> v(r, r)))
+below: Float = mean(IntSeq(2, n).toList().map((r) -> v(r, r - 1)))
+above: Float = mean(IntSeq(1, n - 1).toList().map((r) -> v(r, r + 1)))
+/// Rows whose highest cell is the real next frame.
+diagonalWins: Int = IntSeq(1, n).toList().filter((r) ->
+  IntSeq(1, n).toList().every((c) -> c == r || v(r, c) < v(r, r))).length
+
+local px = 34
+local pad = 110
+local size = pad + n * px + 20
+
+local function stroke(r: Int, c: Int): String =
+  if (r == c) " stroke=\"#c0392b\" stroke-width=\"2\"" else ""
+
+local function shade(x: Number): String =
+  let (g = (255.0 - x * 235.0).round().toInt()) "rgb(\(g),\(g),\((255.0 - x * 140.0).round().toInt()))"
+
+output {
+  text = new Listing<String> {
+    #"<svg xmlns="http://www.w3.org/2000/svg" width="\#(size)" height="\#(size + 70)" font-family="Helvetica, Arial, sans-serif">"#
+    #"<rect width="100%" height="100%" fill="rgb(251,250,247)"/>"#
+    #"<text x="12" y="22" font-size="14" fill="rgb(34,34,34)">\#(Recurrence.runName)</text>"#
+    #"<text x="12" y="40" font-size="12" fill="rgb(102,102,102)">\#(verdict)</text>"#
+    for (r in IntSeq(1, n)) {
+      for (c in IntSeq(1, n)) {
+        #"<rect x="\#(pad + (c - 1) * px)" y="\#(pad + (r - 1) * px - 40)" width="\#(px - 2)" height="\#(px - 2)" fill="\#(shade(v(r, c)))"\#(stroke(r, c))/>"#
+        #"<text x="\#(pad + (c - 1) * px + px / 2 - 1)" y="\#(pad + (r - 1) * px - 40 + px / 2 + 4)" font-size="9" text-anchor="middle" fill="\#(if (v(r, c) > 0.55) "white" else "rgb(68,68,68)")">\#((v(r, c) * 100.0).round().toInt())</text>"#
+      }
+      #"<text x="\#(pad - 6)" y="\#(pad + (r - 1) * px - 40 + px / 2 + 4)" font-size="9" text-anchor="end" fill="rgb(85,85,85)">before \#(Recurrence.labels[r - 1])</text>"#
+    }
+    for (c in IntSeq(1, n)) {
+      #"<text transform="translate(\#(pad + (c - 1) * px + px / 2 + 3),\#(pad - 46)) rotate(-60)" font-size="9" fill="rgb(85,85,85)">\#(Recurrence.labels[c - 1])</text>"#
+    }
+    #"<text x="12" y="\#(size + 10)" font-size="11" fill="rgb(34,34,34)">rows: room before each message · columns: candidate next message · red: the real next message</text>"#
+    #"<text x="12" y="\#(size + 28)" font-size="11" fill="rgb(34,34,34)">diagonal \#(diagonal.toFixed(2)) · just sent \#(below.toFixed(2)) · after next \#(above.toFixed(2)) · real next ranked first in \#(diagonalWins)/\#(n) rows</text>"#
+    "</svg>"
+  }.join("\n")
+}

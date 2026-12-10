@@ -1,0 +1,121 @@
+/// Does Jev's "same act?" agree with the relay protocol's own labels?
+///
+/// Before any pace hand is fitted, the pairwise criterion it would rest on is
+/// checked against labels nobody here wrote: the act each agent message
+/// performs, as the YOARS relay recorded it (`communication_kind`, plus
+/// whether it replies to something). No human labels.
+///
+///   pkl eval pkl/SameAct.pkl -p corpus=/abs/corpus/runs -f json
+///
+/// Dev runs only: `deepseek-flash-232735` plus the first nine others of the
+/// cell in hash order. The test pairs for the pilot must not come from these.
+module SameAct
+
+import "https://raw.githubusercontent.com/null-hype/agent-plugins/f7b3c7dfe8dc4f8cdf2833d4ca00ddfe395c4286/src/jev/pkl/Jev.pkl"
+import "Candidates.pkl"
+
+criterion = "same-act/1"
+
+local root = read("prop:corpus")
+local perClass = (read?("prop:perClass") ?? "7").toInt()
+
+typealias Act = "ask"|"answer"|"announce"|"progress"
+
+/// The act, from the relay's fields alone.
+const function act(m: Mapping): Act? =
+  let (kind = m["communication_kind"])
+  if (kind.startsWith("request_")) "ask"
+  else if (kind == "progress_update") "progress"
+  else if (kind == "inform" && m["reply_to_message_key"] != null) "answer"
+  else if (kind == "inform") "announce"
+  else null
+
+local function substantive(r: Candidates.Run): List<Mapping> =
+  r.messages.filter((m) -> Candidates.who(r, m) != "operator"
+    && !(m["body"] as String).startsWith("PARTICIPATION-OK")
+    && act(m) != null)
+
+local cell: List<Candidates.Run> =
+  let (seed = Candidates.load(root, "deepseek-flash-232735")!!)
+  Candidates.cell(root, seed).add(seed)
+    .filter((r) -> r.fleet == "deepseek-flash")
+
+devRuns: List<String> =
+  List("deepseek-flash-232735") + cell.map((r) -> r.name)
+    .filter((n) -> n != "deepseek-flash-232735")
+    .sortBy((n) -> n.sha256).take(9)
+
+local function words(s: String): Set<String> =
+  s.toLowerCase().split(Regex(#"[^a-z0-9_]+"#)).filter((w) -> w.length > 1).toSet()
+
+local function jaccard(a: String, b: String): Float =
+  let (x = words(a)) let (y = words(b))
+  if (x.isEmpty && y.isEmpty) 0.0 else x.intersect(y).length / (x + y).length
+
+class Pair {
+  id: String
+  run: String
+  a: Int
+  b: Int
+  actA: Act
+  actB: Act
+  same: Boolean = actA == actB
+  jaccard: Float
+  /// Set on the order-swapped copy of a pair.
+  swapOf: String?
+}
+
+local function pairsFor(r: Candidates.Run): List<Pair> =
+  let (ms = substantive(r))
+  let (all = IntSeq(0, ms.length - 1).toList().flatMap((i) -> IntSeq(0, i - 1).toList().map((k) -> List(k, i))))
+  let (ranked = all.sortBy((p) -> "\(r.name)/\(p[0])/\(p[1])".sha256))
+  let (sameAll = ranked.filter((p) -> act(ms[p[0]]) == act(ms[p[1]])))
+  let (diffAll = ranked.filter((p) -> act(ms[p[0]]) != act(ms[p[1]])))
+  // Balanced per run: as many of each as the scarcer kind allows.
+  let (n = List(perClass, sameAll.length, diffAll.length).min)
+  let (same = sameAll.take(n))
+  let (diff = diffAll.take(n))
+  let (base = (same + diff).map((p) -> new Pair {
+    id = "\(r.name.drop(15))-\(p[0] + 1)-\(p[1] + 1)"
+    run = r.name; a = p[0] + 1; b = p[1] + 1
+    actA = act(ms[p[0]])!!; actB = act(ms[p[1]])!!
+    jaccard = jaccard(ms[p[0]]["body"], ms[p[1]]["body"])
+  }))
+  // The first two pairs of each run are also asked in the other order.
+  base + base.take(2).map((p) -> (p) {
+    id = "\(p.id)-swap"; a = p.b; b = p.a; actA = p.actB; actB = p.actA; swapOf = p.id
+  })
+
+local runs = devRuns.map((n) -> cell.find((r) -> r.name == n))
+
+hidden pairsByRun: Map<String, List<Pair>> = runs.toMap((r) -> r.name, (r) -> pairsFor(r))
+
+pairs: List<Pair> = pairsByRun.values.flatten()
+
+local function ask(p: Pair): Jev.NoulQuestion = new {
+  type = "noul"
+  instructions =
+    "`state.messages` is one team's coordination channel, numbered from 1. "
+    + "Do message #\(p.a) and message #\(p.b) perform the same kind of act in the conversation, "
+    + "regardless of topic or wording? Kinds of act include asking someone for something, "
+    + "answering someone, announcing something to everyone, and reporting progress."
+  criteria {
+    `true` = "Both messages do the same kind of thing in the conversation."
+    `false` = "The two messages do different kinds of thing in the conversation."
+  }
+}
+
+/// One request per dev run: the run's substantive messages, and its pairs.
+requests: Listing<Jev.JevRequest> = new {
+  for (r in runs) {
+    new Jev.JevRequest {
+      state = new Mapping {
+        ["messages"] = substantive(r).mapIndexed((i, m) ->
+          "#\(i + 1) \(Candidates.who(r, m)): \(m["body"])").toListing()
+      }
+      questions {
+        for (p in pairsByRun[r.name]) { [p.id] = ask(p) }
+      }
+    }
+  }
+}

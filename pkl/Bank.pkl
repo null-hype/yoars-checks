@@ -1,0 +1,101 @@
+/// A frozen candidate bank, scored row by row against a target run's room.
+///
+/// The bank is 16 messages from other dev runs of the same cell, chosen by
+/// hash before any target run is read, with stable IDs. No target-run
+/// message, speaker or phase goes into it. Each item keeps where it sat in
+/// its own source run(s): "position in the example's source run", not stage.
+///
+///   pkl eval pkl/Bank.pkl -p corpus=/abs/corpus/runs \
+///     -x 'new JsonRenderer {}.renderValue(rows["deepseek-flash-232735"][0])'
+///
+/// Both targets are dev runs from here on: neither may appear in a held-out test.
+module Bank
+
+import "https://raw.githubusercontent.com/null-hype/agent-plugins/f7b3c7dfe8dc4f8cdf2833d4ca00ddfe395c4286/src/jev/pkl/Jev.pkl"
+import "Candidates.pkl"
+import "SameAct.pkl"
+
+criterion = "plausible-next/1"
+size = 16
+
+targets: List<String> = List("deepseek-flash-232735", "deepseek-flash-233722")
+
+local root = read("prop:corpus")
+
+/// Agent messages, without participation echoes: the same masking for the
+/// bank's positions and for the target's frames.
+function substantive(r: Candidates.Run): List<Mapping> =
+  r.messages.filter((m) -> Candidates.who(r, m) != "operator"
+    && !(m["body"] as String).startsWith("PARTICIPATION-OK"))
+
+sources: List<String> = SameAct.devRuns.filter((n) -> !targets.contains(n))
+
+local sourceRuns = sources.map((n) -> Candidates.load(root, n)!!)
+
+// Every substantive message in the sources, with its position in its run.
+local entries: List<Pair<String, Float>> = sourceRuns.flatMap((r) ->
+  let (subs = substantive(r))
+  subs.mapIndexed((i, m) -> Pair(m["body"] as String, if (subs.length > 1) i / (subs.length - 1) else 0.5)))
+
+class Item {
+  id: String
+  text: String
+  /// Position in each source run where this exact text appears, 0 to 1.
+  positions: List<Float>
+  support: Int = positions.length
+  median: Float = let (s = positions.sort()) if (s.length.isOdd) s[s.length ~/ 2] else (s[s.length ~/ 2 - 1] + s[s.length ~/ 2]) / 2
+  spread: Float = positions.max - positions.min
+}
+
+items: List<Item> =
+  let (byText = entries.groupBy((p) -> p.first))
+  byText.keys.toList().sortBy((t) -> t.sha256).take(size).mapIndexed((i, t) -> new Item {
+    id = "b\((i + 1).toString().padStart(2, "0"))"
+    text = t
+    positions = byText[t].map((p) -> p.second)
+  })
+
+local function ask(it: Item): Jev.NoulQuestion = new {
+  type = "noul"
+  instructions =
+    "`state.room` is a coordination channel, one message per line, in order; it may be empty. "
+    + "Would the following be a plausible next message in this room, in meaning if not in exact wording?\n\n\(it.text)"
+  criteria {
+    `true` = "Something with this meaning could plausibly come next, given the room so far."
+    `false` = "Something with this meaning would not plausibly come next here."
+  }
+}
+
+local function request(room: String): Jev.JevRequest = new {
+  state = new Mapping { ["room"] = room }
+  questions { for (it in items) { [it.id] = ask(it) } }
+}
+
+/// The no-context baseline: the same 16 questions about an empty room.
+empty: Jev.JevRequest = request("")
+
+class Frame {
+  index: Int
+  seq: Int
+  sender: String
+  kind: String
+  key: String
+  replyTo: String?
+}
+
+/// Per target: one request per substantive frame, for the room just before it.
+rows: Map<String, List<Jev.JevRequest>> = targets.toMap((n) -> n, (n) ->
+  let (r = Candidates.load(root, n)!!)
+  substantive(r).map((f) -> request(
+    r.messages.filter((m) -> m["seq"] < f["seq"]).map((m) -> Candidates.line(r, m)).join("\n"))))
+
+frames: Map<String, List<Frame>> = targets.toMap((n) -> n, (n) ->
+  let (r = Candidates.load(root, n)!!)
+  substantive(r).mapIndexed((i, m) -> new Frame {
+    index = i + 1
+    seq = m["seq"]
+    sender = Candidates.who(r, m)
+    kind = m["communication_kind"]
+    key = m["message_key"]
+    replyTo = m["reply_to_message_key"]
+  }))

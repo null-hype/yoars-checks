@@ -1,0 +1,103 @@
+/// Candidate next frames, drawn from the corpus.
+///
+/// For a message in a run, the candidates are that real message plus k real
+/// messages the same role sent at the same point in other runs of the same
+/// cell. Nothing is generated: distractors are realistic because they are
+/// real, and no task semantics are written into the rule.
+module Candidates
+
+import "pkl:json"
+
+/// Bump when the rule changes; results under different selectors are not
+/// comparable.
+selector = "same-cell-fleet-role-phase/2"
+
+/// Relative position in the run, plus or minus.
+const window = 0.2
+
+local parser = new json.Parser { useMapping = true }
+
+class Run {
+  name: String
+  task: String
+  workspace: String
+  fleet: String?
+  roleOf: Map<String, String>
+  messages: List<Mapping>
+}
+
+function load(root: String, n: String): Run? =
+  let (m = read?("file:\(root)/\(n)/run_manifest.json"))
+  if (m == null) null else
+  let (man = parser.parse(m.text))
+  let (roster = man["roster"].toMap())
+  new Run {
+    name = n
+    task = man["run"]["task"]
+    workspace = man["run"]["workspace"]
+    fleet = man["run"].getOrNull("fleet_label")
+    roleOf = roster.keys.toMap((r) -> roster[r]["principal_id"], (r) -> r)
+    messages = parser.parse(read("file:\(root)/\(n)/messages.json").text).toList()
+  }
+
+const function who(r: Run, m: Mapping): String = r.roleOf.getOrNull(m["sender_principal_id"]) ?? "operator"
+
+/// One line of the room as an agent would read it.
+const function line(r: Run, m: Mapping): String =
+  "#\(m["seq"]) \(who(r, m)) [\(m["communication_kind"]), \(m["distribution_mode"])]: \(m["body"])"
+
+/// Other runs of the same cell and fleet that did not fail.
+function cell(root: String, cur: Run): List<Run> =
+  read*("file:\(root)/*/run_manifest.json").keys.toList()
+    .map((u) -> u.split("/").dropLast(1).last)
+    .filter((n) -> n != cur.name && !n.endsWith("-failed"))
+    .map((n) -> load(root, n)).filterNonNull()
+    .filter((r) -> r.task == cur.task && r.workspace == cur.workspace && r.fleet == cur.fleet) as List<Run>
+
+const local letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+
+class Option {
+  id: String
+  text: String
+  /// "<run>#<seq>"; kept back, never sent.
+  source: String
+}
+
+/// The question at one message: the room before it, and k+1 options.
+class Step {
+  run: Run
+  others: List<Run>
+  seq: Int
+  k: Int
+
+  target: Mapping = run.messages.find((m) -> m["seq"] == seq)
+  role: String = who(run, target)
+  hidden phase: Float = run.messages.indexOf(target) / run.messages.length
+
+  /// What the speaker could have read: every message before this one.
+  room: String = run.messages.filter((m) -> m["seq"] < seq).map((m) -> line(run, m)).join("\n")
+
+  hidden pool: List<Pair<String, String>> = others
+    .flatMap((r) -> r.messages.mapIndexed((i, m) -> Pair(r, Pair(i, m))))
+    .filter((x) -> who(x.first, x.second.second) == role)
+    .filter((x) -> (x.second.first / x.first.messages.length - phase).abs <= window)
+    .map((x) -> Pair("\(x.first.name)#\(x.second.second["seq"])", x.second.second["body"] as String))
+    .filter((p) -> p.second != target["body"])
+    .sortBy((p) -> p.first.sha256)
+    // One option per distinct text: the first source, in hash order, keeps it.
+    .fold(List(), (acc, p) -> if (acc.any((q) -> q.second == p.second)) acc else acc.add(p))
+
+  poolSize: Int = pool.length
+  hidden picked = pool.take(k)
+  /// Where the real message sits; fixed by the run and seq, not by its text.
+  answerSlot: Int = (run.name + seq.toString()).sha256Int.abs % (picked.length + 1)
+  answer: String = letters[answerSlot]
+
+  options: List<Option> =
+    let (all = picked.take(answerSlot) + List(Pair("\(run.name)#\(seq)", target["body"] as String)) + picked.drop(answerSlot))
+    all.mapIndexed((i, p) -> new Option { id = letters[i]; text = p.second; source = p.first })
+}
+
+/// The next message after `seq` sent by the same role, or null.
+function nextBy(run: Run, seq: Int, role: String): Int? =
+  run.messages.filter((m) -> m["seq"] > seq && who(run, m) == role).firstOrNull?.getOrNull("seq")

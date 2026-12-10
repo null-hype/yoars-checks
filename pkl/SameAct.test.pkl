@@ -1,0 +1,33 @@
+/// Facts about the same-act check, before anything is sent.
+///   pkl test pkl/SameAct.test.pkl -p corpus=/abs/corpus/runs
+amends "pkl:test"
+
+import "SameAct.pkl"
+
+local sent = SameAct.requests.toList().map((r) -> new JsonRenderer {}.renderValue(r)).join("\n")
+
+facts {
+  ["Ten dev runs, starting with the one already used"] {
+    SameAct.devRuns.length == 10
+    SameAct.devRuns.first == "deepseek-flash-232735"
+    SameAct.devRuns.toSet().length == 10
+  }
+  ["Pairs are balanced: as many same-act as different-act, per run"] {
+    SameAct.devRuns.every((n) ->
+      let (ps = SameAct.pairs.filter((p) -> p.run == n && p.swapOf == null))
+      ps.filter((p) -> p.same).length == ps.filter((p) -> !p.same).length)
+  }
+  ["Every swapped pair mirrors an asked pair"] {
+    SameAct.pairs.filter((p) -> p.swapOf != null).every((s) ->
+      let (o = SameAct.pairs.find((p) -> p.id == s.swapOf)) s.a == o.b && s.b == o.a)
+  }
+  // Agents sometimes name the protocol in their own words ("message 10301 is
+  // a request_reply to me"); that is room content and stays. What must not be
+  // sent is a label we attach: each line is only number, role and body.
+  ["The protocol labels are not attached to any message"] {
+    !sent.contains("communication_kind")
+    !sent.contains("reply_to_message_key")
+    SameAct.requests.toList().every((r) -> (r.state as Mapping)["messages"].toList()
+      .every((l) -> l.matches(Regex(#"(?s)#\d+ [a-z]+: .*"#))))
+  }
+}

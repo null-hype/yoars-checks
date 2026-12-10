@@ -1,0 +1,53 @@
+/// A run's next-frame recurrence plot, as Jev payloads.
+///
+/// Row r is the room just before the run's r-th substantive frame (teacher
+/// forced: every real message before it). Column c is the run's c-th frame.
+/// Each cell asks Jev: is frame c the next message in this room? The real
+/// next frame is on the main diagonal (c == r); frames already sent are below
+/// it, later frames above it.
+///
+///   pkl eval pkl/Recurrence.pkl -p corpus=/abs/corpus/runs -p run=<name> \
+///     -x 'new JsonRenderer {}.renderValue(requests[0])'
+module Recurrence
+
+import "https://raw.githubusercontent.com/null-hype/agent-plugins/f7b3c7dfe8dc4f8cdf2833d4ca00ddfe395c4286/src/jev/pkl/Jev.pkl"
+import "Candidates.pkl"
+
+question = "next-in-room/1"
+
+local root = read("prop:corpus")
+runName: String = read("prop:run")
+local run = Candidates.load(root, runName)!!
+
+/// Agent messages, without participation echoes.
+hidden frames: List<Mapping> = run.messages.filter((m) ->
+  Candidates.who(run, m) != "operator" && !(m["body"] as String).startsWith("PARTICIPATION-OK"))
+
+n: Int = frames.length
+labels: List<String> = frames.map((m) -> "\(Candidates.who(run, m)) #\(m["seq"])")
+
+local function room(r: Int): String =
+  run.messages.filter((m) -> m["seq"] < frames[r - 1]["seq"]).map((m) -> Candidates.line(run, m)).join("\n")
+
+local function ask(c: Int): Jev.NoulQuestion = new {
+  type = "noul"
+  instructions =
+    "`state.room` is a coordination channel, one message per line, in order. "
+    + "Is the following the next message anyone sends in this room?\n\n\(frames[c - 1]["body"])"
+  criteria {
+    `true` = "This message comes next, given everything in the room so far."
+    `false` = "This message does not come next: it was already sent, belongs later, or belongs elsewhere."
+  }
+}
+
+/// One request per row.
+requests: Listing<Jev.JevRequest> = new {
+  for (r in IntSeq(1, n)) {
+    new Jev.JevRequest {
+      state = new Mapping { ["room"] = room(r) }
+      questions {
+        for (c in IntSeq(1, n)) { ["r\(r)-c\(c)"] = ask(c) }
+      }
+    }
+  }
+}
