@@ -1,0 +1,89 @@
+/// One event on a YOARS run's timeline.
+///
+/// Ordering: by `at` (UTC, microseconds), then `rank` (relay 0, before an
+/// agent's write or pull at the same instant), then `seq` for relay frames
+/// and (`role`, `line`) for agent frames.
+module Frame
+
+typealias Kind = "inform"|"request_reply"|"request_execution"|"artifact_update"
+typealias Distribution = "direct"|"broadcast"|"broadcast_others"
+
+/// A relay message, field for field as in messages.json. Declaration order is
+/// the file's key order; PyJson renders it back byte for byte.
+class Message {
+  message_key: String
+  seq: Int
+  channel_key: String
+  sender_principal_id: String
+  body: String
+  parse_mode: "text"
+  goal: String?
+  communication_kind: Kind
+  distribution_mode: Distribution
+  retention: "retained"
+  resource_key: String?
+  thread_root_key: String?
+  reply_to_message_key: String?
+  attributed_to: String?
+  request_id: String?
+  response_status: "agent_generated"?
+  provenance: Provenance
+  created_at: String
+}
+
+class Provenance {
+  actor_principal_id: String
+  acting_mode: "human"|"autonomous_agent"
+  operator_principal_id: String?
+  endpoint_id: String?
+  auth_context_id: String?
+}
+
+abstract class Event {
+  /// UTC, microseconds: "2026-08-25T23:28:17.556000Z".
+  at: String
+  fixed rank: Int
+}
+
+class RelayFrame extends Event {
+  fixed rank = 0
+  seq: Int
+  /// A roster role, or "operator".
+  sender: String
+  /// For artifact_update: "<role> published <sha> (parent <sha>)". The
+  /// operator's post-receive hook sends these, so `sender` is "operator" and
+  /// the publishing role is `publishedBy`.
+  publishedBy: String?
+  publishes: String?
+  parent: String?
+  message: Message
+}
+
+abstract class AgentEvent extends Event {
+  fixed rank = 1
+  role: String
+  callId: String
+  /// When the agent asked; `at` is when the tool returned.
+  calledAt: String
+  /// Line in session-<role>.jsonl, 1-based.
+  line: Int
+}
+
+/// A successful write or edit, relative to /work/app.
+class WriteFrame extends AgentEvent {
+  tool: "write"|"edit"
+  path: String
+  content: String?
+  oldText: String?
+  newText: String?
+}
+
+/// A bash call that runs git pull, fetch, rebase or merge.
+class PullFrame extends AgentEvent {
+  command: String
+  /// Git's output shows no fatal:, error:, CONFLICT or "could not apply"
+  /// line. The tool's own status is not used: a pull chained with a failing
+  /// `ls` reports an error although the pull worked, and `pull ...; echo`
+  /// reports success although it failed.
+  ok: Boolean
+}

@@ -1,0 +1,127 @@
+// A run's timeline: relay frames from messages.json, writes and pulls from
+// session-<role>.jsonl, in one ordered list.
+//   pkl eval pkl/timeline.pkl -p run=/abs/corpus/runs/<name> -f json
+// Writes and pulls follow the replay's rules: a call whose result is an error
+// (isError, or text starting "error"/"failed") is not a write; edit arguments
+// are oldText/newText or old_string/new_string; paths are relative to /work/app.
+import "pkl:json"
+import "Frame.pkl"
+
+local dir = read("prop:run")
+local parser = new json.Parser { useMapping = true }
+local function load(name: String) = parser.parse(read("file:\(dir)/\(name)").text)
+
+local manifest = load("run_manifest.json")
+local roles: List<String> = manifest["roster"].toMap().keys.toList().sort()
+local roleOf: Map<String, String> =
+  roles.toMap((r) -> manifest["roster"][r]["principal_id"], (r) -> r)
+local function who(principal: String): String = roleOf.getOrNull(principal) ?? "operator"
+
+// "2026-08-25T23:28:17.556Z" -> "2026-08-25T23:28:17.556000Z"
+local function micros(t: String): String =
+  let (frac = t.drop(20).dropLast(1)) t.take(20) + frac.padEnd(6, "0") + "Z"
+
+local published = Regex(#"(\S+) published ([0-9a-f]+) \(parent ([0-9a-f]+|none)\)"#)
+
+local function message(m): Frame.Message = new {
+  message_key = m["message_key"]
+  seq = m["seq"]
+  channel_key = m["channel_key"]
+  sender_principal_id = m["sender_principal_id"]
+  body = m["body"]
+  parse_mode = m["parse_mode"]
+  goal = m["goal"]
+  communication_kind = m["communication_kind"]
+  distribution_mode = m["distribution_mode"]
+  retention = m["retention"]
+  resource_key = m["resource_key"]
+  thread_root_key = m["thread_root_key"]
+  reply_to_message_key = m["reply_to_message_key"]
+  attributed_to = m["attributed_to"]
+  request_id = m["request_id"]
+  response_status = m["response_status"]
+  provenance {
+    actor_principal_id = m["provenance"]["actor_principal_id"]
+    acting_mode = m["provenance"]["acting_mode"]
+    operator_principal_id = m["provenance"]["operator_principal_id"]
+    endpoint_id = m["provenance"]["endpoint_id"]
+    auth_context_id = m["provenance"]["auth_context_id"]
+  }
+  created_at = m["created_at"]
+}
+
+local relay: List<Frame.RelayFrame> = load("messages.json").toList().map((m) ->
+  let (pub = if (m["communication_kind"] == "artifact_update") published.findMatchesIn(m["body"]).firstOrNull else null)
+  new Frame.RelayFrame {
+    at = m["created_at"]
+    seq = m["seq"]
+    sender = who(m["sender_principal_id"])
+    publishedBy = pub?.groups?.getOrNull(1)?.value
+    publishes = pub?.groups?.getOrNull(2)?.value
+    parent = pub?.groups?.getOrNull(3)?.value
+    message = message(m)
+  })
+
+// A pull whose output shows git failing, even when the command as a whole
+// succeeded (e.g. `git pull ... 2>&1; echo`).
+local gitFailed = Regex(#"(?m)^(fatal:|error:|CONFLICT|could not apply)"#)
+
+local pullCommand = Regex(#"git (pull|fetch|rebase|merge)\b"#)
+
+local function arg(a, keys: List<String>): String? =
+  keys.map((k) -> a.getOrNull(k)).filter((v) -> v is String).firstOrNull
+
+local function agentEvents(who_: String): List<Frame.AgentEvent> =
+  let (lines = read("file:\(dir)/session-\(who_).jsonl").text.split("\n").filter((l) -> !l.isEmpty))
+  let (entries = lines.mapIndexed((i, l) -> Pair(i + 1, parser.parse(l)))
+    .filter((e) -> e.second["type"] == "message"))
+  let (calls = entries.filter((e) -> e.second["message"]["role"] == "assistant")
+    .flatMap((e) -> let (c = e.second["message"]["content"])
+      if (c is Listing) c.toList().filter((p) -> p["type"] == "toolCall").map((p) -> List(e.first, e.second["timestamp"], p))
+      else List())
+    .toMap((x) -> x[2]["id"], (x) -> x))
+  entries
+    .filter((e) -> e.second["message"]["role"] == "toolResult" && calls.containsKey(e.second["message"].getOrNull("toolCallId") ?? ""))
+    .map((e) ->
+      let (call = calls[e.second["message"]["toolCallId"]])
+      let (p = call[2])
+      let (a = p["arguments"])
+      let (c = e.second["message"]["content"])
+      let (text = if (c is Listing) c.toList().map((t) -> t.getOrNull("text") ?? "").join("") else "")
+      let (succeeded = !(e.second["message"].getOrNull("isError") == true)
+        && !text.toLowerCase().startsWith("error") && !text.toLowerCase().startsWith("failed"))
+      if ((p["name"] == "write" || p["name"] == "edit") && succeeded && arg(a, List("path")) != null)
+        new Frame.WriteFrame {
+          at = micros(e.second["timestamp"])
+          role = who_
+          callId = p["id"]
+          calledAt = micros(call[1])
+          line = call[0]
+          tool = p["name"]
+          path = arg(a, List("path"))!!.replaceFirst("/work/app/", "")
+          content = arg(a, List("content"))
+          oldText = arg(a, List("oldText", "old_string"))
+          newText = arg(a, List("newText", "new_string"))
+        }
+      else if (p["name"] == "bash" && (arg(a, List("command")) ?? "").contains(pullCommand))
+        new Frame.PullFrame {
+          at = micros(e.second["timestamp"])
+          role = who_
+          callId = p["id"]
+          calledAt = micros(call[1])
+          line = call[0]
+          command = arg(a, List("command"))!!
+          ok = !text.contains(gitFailed)
+        }
+      else null)
+    .filterNonNull() as List<Frame.AgentEvent>
+
+local function before(x: Frame.Event, y: Frame.Event): Boolean =
+  if (x.at != y.at) x.at < y.at
+  else if (x.rank != y.rank) x.rank < y.rank
+  else if (x is Frame.RelayFrame && y is Frame.RelayFrame) x.seq < y.seq
+  else if (x is Frame.AgentEvent && y is Frame.AgentEvent)
+    (if (x.role != y.role) x.role < y.role else x.line < y.line)
+  else false
+
+frames: List<Frame.Event> = (relay + roles.flatMap((r) -> agentEvents(r))).sortWith((x, y) -> before(x, y))

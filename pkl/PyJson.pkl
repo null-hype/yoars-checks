@@ -1,0 +1,37 @@
+/// Renders a value exactly as Python's `json.dumps(v, indent=2, ensure_ascii=True)`.
+/// The YOARS corpus exports were written that way; Pkl's JsonRenderer writes
+/// raw UTF-8 and `1.0E11`, so it cannot reproduce them byte for byte.
+module PyJson
+
+local safe = Regex(#"[ !#-\[\]-~]*"#)
+
+local short: Map<Int, String> = Map(8, "\\b", 9, "\\t", 10, "\\n", 12, "\\f", 13, "\\r", 34, "\\\"", 92, "\\\\")
+
+local function hex4(n: Int): String = "\\u" + n.toRadixString(16).padStart(4, "0")
+
+local function escapeCp(cp: Int): String =
+  if (short.containsKey(cp)) short[cp]
+  else if (cp >= 32 && cp < 127) cp.toChar()
+  else if (cp < 65536) hex4(cp)
+  else let (v = cp - 65536) hex4(55296 + v.shr(10)) + hex4(56320 + v.and(1023))
+
+function string(s: String): String =
+  "\"" + (if (s.matches(safe)) s else s.codePoints.map((cp) -> escapeCp(cp)).join("")) + "\""
+
+function render(v: Any, pad: String): String =
+  if (v == null) "null"
+  else if (v is Boolean) v.toString()
+  else if (v is Int) v.toString()
+  else if (v is Float) throw("float rendering is not implemented yet: \(v)")
+  else if (v is String) string(v)
+  else if (v is Mapping || v is Map || v is Typed)
+    let (m = if (v is Map) v else v.toMap())
+      if (m.isEmpty) "{}"
+      else "{\n" + m.entries.map((e) -> pad + "  " + string(e.first) + ": " + render(e.second, pad + "  ")).join(",\n") + "\n" + pad + "}"
+  else if (v is Listing || v is List)
+    let (l = if (v is Listing) v.toList() else v)
+      if (l.isEmpty) "[]"
+      else "[\n" + l.map((x) -> pad + "  " + render(x, pad + "  ")).join(",\n") + "\n" + pad + "]"
+  else throw("cannot render \(v.getClass())")
+
+function dumps(v: Any): String = render(v, "")

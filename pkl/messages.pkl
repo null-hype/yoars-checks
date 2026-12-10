@@ -1,0 +1,9 @@
+// messages.json, rendered back from the timeline's typed relay frames.
+//   pkl eval pkl/messages.pkl -p run=/abs/corpus/runs/<name>
+import "Frame.pkl"
+import "PyJson.pkl"
+import "timeline.pkl"
+
+local relay = timeline.frames.filter((f) -> f is Frame.RelayFrame) as List<Frame.RelayFrame>
+
+output { text = PyJson.dumps(relay.sortBy((f) -> f.seq).map((f) -> f.message)) }

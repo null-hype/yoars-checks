@@ -1,0 +1,9 @@
+// Parse a corpus JSON file and render it back with PyJson.
+//   pkl eval pkl/roundtrip.pkl -p file=/abs/path.json -p newline=true
+import "pkl:json"
+import "PyJson.pkl"
+
+local path = read("prop:file")
+local value = new json.Parser { useMapping = true }.parse(read("file:" + path).text)
+
+output { text = PyJson.dumps(value) + (if (read("prop:newline") == "true") "\n" else "") }
