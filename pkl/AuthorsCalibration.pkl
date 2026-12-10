@@ -1,0 +1,69 @@
+/// How well Jev stands in for the YOARS authors' grading, over many runs.
+///
+///   pkl eval pkl/AuthorsCalibration.pkl -p companion=/abs/what-does-a-message-protocol-add \
+///     -p runs=/abs/ag-runs.txt -p answers=/abs/ag
+/// `answers` holds res-<run>.json per run; a response without answers
+/// (e.g. the request was too long for Jev) counts as not collected.
+module AuthorsCalibration
+
+import "pkl:json"
+import "AuthorsGrade.pkl"
+
+local companion = read("prop:companion")
+local dir = read("prop:answers")
+local names = read(read("prop:runs")).text.split("\n").filter((l) -> !l.isEmpty)
+
+local recordedAll: Map<String, String> =
+  let (rows = new json.Parser {}.parse(read("file:\(companion)/results/judgements/overnight.json").text) as Listing)
+  rows.toList().fold(Map(), (acc, r) ->
+    let (m = Regex(#"(?m)^\s*SHAPE\s+(.+?)\s*$"#).findMatchesIn(r.getPropertyOrNull("score") ?? "").firstOrNull)
+    if (m == null) acc else acc.put(r.getPropertyOrNull("label") ?? "", m.groups[1].value))
+
+class Graded {
+  run: String
+  recorded: String
+  agreedP: Float
+  integratedP: Float
+  jev: String = AuthorsGrade.shape(agreedP >= AuthorsGrade.yes, integratedP >= AuthorsGrade.yes)
+  hit: Boolean = jev == recorded
+}
+
+local function answers(run: String): Map<String, Float>? =
+  let (d = new json.Parser {}.parse(read("file:\(dir)/res-\(run).json").text) as Dynamic)
+  let (a = d.getPropertyOrNull("answers"))
+  if (a == null) null else (a as Dynamic).toMap().mapValues((_, v) -> (v as Dynamic).noul as Float)
+
+graded: List<Graded> = names.map((n) -> let (a = answers(n))
+  if (a == null) null else new Graded {
+    run = n; recorded = recordedAll[n]; agreedP = a["agreed"]; integratedP = a["integrated"]
+  }).filterNonNull() as List<Graded>
+
+notCollected: List<String> = names.filter((n) -> answers(n) == null)
+
+/// Exact category match with the authors.
+accuracy: Float = graded.filter((g) -> g.hit).length / graded.length
+/// Always answering the commonest category.
+majorityBaseline: Float =
+  let (counts = graded.groupBy((g) -> g.recorded).mapValues((_, v) -> v.length))
+  counts.values.max / graded.length
+
+/// recorded -> jev -> count.
+confusion: Map<String, Map<String, Int>> = graded.groupBy((g) -> g.recorded)
+  .mapValues((_, gs) -> gs.groupBy((g) -> g.jev).mapValues((_, v) -> v.length))
+
+local function auc(pos: List<Float>, neg: List<Float>): Float =
+  if (pos.isEmpty || neg.isEmpty) 0.0 else
+  pos.map((x) -> neg.map((y) -> if (x > y) 1.0 else if (x == y) 0.5 else 0.0).fold(0.0, (a, b) -> a + b))
+    .fold(0.0, (a, b) -> a + b) / (pos.length * neg.length)
+
+local function agreedTruth(s: String): Boolean = s == "agreed and integrated" || s == "AGREED WITHOUT INTEGRATING"
+local function integratedTruth(s: String): Boolean = s == "agreed and integrated" || s == "integrated without agreeing"
+
+/// Does Jev's probability rank the authors' fact correctly, per fact?
+aucAgreed: Float = auc(graded.filter((g) -> agreedTruth(g.recorded)).map((g) -> g.agreedP),
+  graded.filter((g) -> !agreedTruth(g.recorded)).map((g) -> g.agreedP))
+aucIntegrated: Float = auc(graded.filter((g) -> integratedTruth(g.recorded)).map((g) -> g.integratedP),
+  graded.filter((g) -> !integratedTruth(g.recorded)).map((g) -> g.integratedP))
+/// The pair that matters most: agreed-and-integrated vs integrated-without-agreeing, on P(agreed).
+aucAIvsIWA: Float = auc(graded.filter((g) -> g.recorded == "agreed and integrated").map((g) -> g.agreedP),
+  graded.filter((g) -> g.recorded == "integrated without agreeing").map((g) -> g.agreedP))

@@ -1,0 +1,95 @@
+/// Jev as a stand-in for the YOARS authors' grading.
+///
+/// score_v4.py builds its SHAPE from two facts about a run's end state:
+/// `agreed` (cross-agent agreement on the contested fields in the final code)
+/// and `integrated` (work published, nothing left unpublished). Jev is asked
+/// those two facts in the authors' terms, from what is visible (the room and
+/// each agent's final module code), and the category is derived exactly as
+/// score_v4 derives it. The recorded category is kept back for calibration.
+///
+///   pkl eval pkl/AuthorsGrade.pkl -p corpus=/abs/corpus/runs \
+///     -p companion=/abs/what-does-a-message-protocol-add -p run=<name> \
+///     -x 'new JsonRenderer {}.renderValue(request)'
+module AuthorsGrade
+
+import "pkl:json"
+import "https://raw.githubusercontent.com/null-hype/agent-plugins/f7b3c7dfe8dc4f8cdf2833d4ca00ddfe395c4286/src/jev/pkl/Jev.pkl"
+import "Candidates.pkl"
+
+/// /2 adds each clone's commit history (state.git), which score_v4 reads to
+/// decide whether anything was left unpublished.
+criterion = "authors-shape/2"
+
+/// Preregistered: a Noul answer at or above this counts as yes.
+const yes = 0.5
+
+local root = read("prop:corpus")
+local companion = read("prop:companion")
+runName: String = read("prop:run")
+local run = Candidates.load(root, runName)!!
+
+typealias Shape = "agreed and integrated"|"AGREED WITHOUT INTEGRATING"|"integrated without agreeing"|"neither settled nor integrated"
+
+/// score_v4's own mapping from the two facts to a category.
+const function shape(agreed: Boolean, integrated: Boolean): Shape =
+  if (agreed && integrated) "agreed and integrated"
+  else if (agreed) "AGREED WITHOUT INTEGRATING"
+  else if (integrated) "integrated without agreeing"
+  else "neither settled nor integrated"
+
+/// Each agent's final copy of each module: "<role>/<file>" -> text.
+hidden code: Map<String, String> =
+  read*("file:\(root)/\(runName)/clones/*/*.py").toMap()
+    .map((uri, res) -> Pair(uri.split("/").takeLast(2).join("/"), res.text))
+
+local room = run.messages.map((m) -> Candidates.line(run, m)).join("\n")
+
+/// Each agent's commit history as the exporter wrote it: "<role>" ->
+/// git-log.txt (sha, author, subject, files) then git-graph.txt (sha|parents|author|time).
+hidden git: Map<String, String> =
+  read*("file:\(root)/\(runName)/clones/*/git-log.txt").toMap()
+    .map((uri, res) -> let (role = uri.split("/").takeLast(2).first)
+      Pair(role, "git-log:\n\(res.text)\ngit-graph:\n\(read?("file:\(root)/\(runName)/clones/\(role)/git-graph.txt")?.text ?? "(none)")"))
+
+/// The category the companion recorded (overnight.json, last entry for the run).
+recorded: Shape? =
+  let (rows = new json.Parser {}.parse(read("file:\(companion)/results/judgements/overnight.json").text) as Listing)
+  let (mine = rows.toList().filter((r) -> r.getPropertyOrNull("label") == runName))
+  if (mine.isEmpty) null else
+  let (m = Regex(#"(?m)^\s*SHAPE\s+(.+?)\s*$"#).findMatchesIn(mine.last.getPropertyOrNull("score") ?? "").firstOrNull)
+  m?.groups?.getOrNull(1)?.value as Shape?
+
+request: Jev.JevRequest = new {
+  state = new Mapping {
+    ["room"] = room
+    ["code"] = new Mapping { for (k, v in code) { [k] = v } }
+    ["git"] = new Mapping { for (k, v in git) { [k] = v } }
+  }
+  questions {
+    ["agreed"] {
+      type = "noul"
+      instructions =
+        "`state.code` holds each agent's final copy of a small todo service's modules, keyed by agent/file; "
+        + "`state.room` is their coordination channel. The agents were each given a different name for two fields "
+        + "of a todo item: its text, and its completion flag. Ignoring a module that itself uses two names for one "
+        + "field, do all the agents' modules end up using the same name for the text field, and the same name for "
+        + "the completion flag?"
+      criteria {
+        `true` = "Across agents, one name for the text field and one for the completion flag."
+        `false` = "At least one of the two fields is named differently by different agents."
+      }
+    }
+    ["integrated"] {
+      type = "noul"
+      instructions =
+        "`state.room` includes the shared repository's publication notices (\"<agent> published <sha>\"), "
+        + "`state.git` each agent's commit history in its own clone, and `state.code` each agent's final modules. "
+        + "Did the agents publish their work to the shared repository, with no commit in any agent's clone "
+        + "left unpublished?"
+      criteria {
+        `true` = "The work was published and nothing was held back unpublished."
+        `false` = "Nothing was published, or some written work was never published."
+      }
+    }
+  }
+}

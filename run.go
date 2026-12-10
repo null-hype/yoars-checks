@@ -22,6 +22,8 @@ type Run struct {
 	Dir *dagger.Directory
 	// The companion repository's harness/, as published.
 	Harness *dagger.Directory
+	// The companion repository's root, as published (harness/, results/, ...).
+	Companion *dagger.Directory
 }
 
 // Write is one successful write or edit tool call an agent made.
@@ -328,4 +330,51 @@ func (r *Run) Verdict(ctx context.Context, workspace *dagger.Directory) (string,
 		WithExec([]string{"python3", "-I", "/harness/verify_" + task + ".py", "/app"},
 			dagger.ContainerWithExecOpts{Expect: dagger.ReturnTypeAny}).
 		Stdout(ctx)
+}
+
+// Shape is the SHAPE line YOARS's own score_v4.py gives an export directory
+// laid out like corpus/runs/<name>. The scorer runs unchanged.
+func (r *Run) Shape(ctx context.Context, export *dagger.Directory) (string, error) {
+	out, err := dag.Container().From("alpine:3.20").
+		WithExec([]string{"apk", "add", "--no-cache", "python3"}).
+		WithDirectory("/c", r.Companion).
+		WithDirectory("/runs/"+r.Name, export).
+		WithExec([]string{"python3", "-I", "/c/harness/score_v4.py", "/runs/" + r.Name}).
+		Stdout(ctx)
+	if err != nil {
+		return "", err
+	}
+	return shapeOf(out)
+}
+
+var shapeLine = regexp.MustCompile(`(?m)^\s*SHAPE\s+(.+?)\s*$`)
+
+func shapeOf(report string) (string, error) {
+	m := shapeLine.FindStringSubmatch(report)
+	if m == nil {
+		return "", fmt.Errorf("no SHAPE line in the score_v4 report:\n%s", report)
+	}
+	return m[1], nil
+}
+
+// RecordedShape is the SHAPE the companion recorded for this run in
+// results/judgements/overnight.json (the last entry with this label).
+func (r *Run) RecordedShape(ctx context.Context) (string, error) {
+	s, err := r.Companion.File("results/judgements/overnight.json").Contents(ctx)
+	if err != nil {
+		return "", err
+	}
+	var rows []struct {
+		Label string `json:"label"`
+		Score string `json:"score"`
+	}
+	if err := json.Unmarshal([]byte(s), &rows); err != nil {
+		return "", fmt.Errorf("overnight.json: %w", err)
+	}
+	for i := len(rows) - 1; i >= 0; i-- {
+		if rows[i].Label == r.Name {
+			return shapeOf(rows[i].Score)
+		}
+	}
+	return "", fmt.Errorf("no recorded judgement for %s in overnight.json", r.Name)
 }

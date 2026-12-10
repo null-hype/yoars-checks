@@ -12,6 +12,7 @@ package main
 import (
 	"context"
 	"dagger/yoars-workspace/internal/dagger"
+	"fmt"
 )
 
 // Pinned by the record's SHA256SUMS; dag.HTTP refuses anything else.
@@ -32,12 +33,13 @@ func (m *YoarsWorkspace) Run(
 	// An unpacked corpus/runs/<name>; fetched from Zenodo when omitted.
 	// +optional
 	runDir *dagger.Directory,
-	// An unpacked companion harness/; fetched from Zenodo when omitted.
+	// The unpacked companion repository (what-does-a-message-protocol-add/);
+	// fetched from Zenodo when omitted.
 	// +optional
-	harness *dagger.Directory,
+	companion *dagger.Directory,
 ) *Run {
-	if runDir != nil && harness != nil {
-		return &Run{Name: name, Dir: runDir, Harness: harness}
+	if runDir != nil && companion != nil {
+		return &Run{Name: name, Dir: runDir, Companion: companion, Harness: companion.Directory("harness")}
 	}
 	unpacked := dag.Container().From("alpine:3.20").
 		WithExec([]string{"apk", "add", "--no-cache", "zstd", "tar"}).
@@ -49,7 +51,8 @@ func (m *YoarsWorkspace) Run(
 	return &Run{
 		Name:    name,
 		Dir:     unpacked.Directory("/data/corpus/runs/" + name),
-		Harness: unpacked.Directory("/data/what-does-a-message-protocol-add/harness"),
+		Companion: unpacked.Directory("/data/what-does-a-message-protocol-add"),
+		Harness:   unpacked.Directory("/data/what-does-a-message-protocol-add/harness"),
 	}
 }
 
@@ -65,7 +68,36 @@ func (m *YoarsWorkspace) Workspace(
 	// +optional
 	runDir *dagger.Directory,
 	// +optional
-	harness *dagger.Directory,
+	companion *dagger.Directory,
 ) (*dagger.Directory, error) {
-	return m.Run(run, runDir, harness).Workspace(ctx, cut)
+	return m.Run(run, runDir, companion).Workspace(ctx, cut)
+}
+
+// OriginalVerdict: YOARS's own score_v4.py, run unchanged on the original
+// export, gives the SHAPE the companion recorded for this run. This is the
+// expected result any replay of the run is later held to.
+// +check
+func (m *YoarsWorkspace) OriginalVerdict(
+	ctx context.Context,
+	// +optional
+	// +default="deepseek-flash-232735"
+	run string,
+	// +optional
+	runDir *dagger.Directory,
+	// +optional
+	companion *dagger.Directory,
+) (string, error) {
+	r := m.Run(run, runDir, companion)
+	got, err := r.Shape(ctx, r.Dir)
+	if err != nil {
+		return "", err
+	}
+	want, err := r.RecordedShape(ctx)
+	if err != nil {
+		return "", err
+	}
+	if got != want {
+		return "", fmt.Errorf("score_v4 on the original export says %q; the companion recorded %q", got, want)
+	}
+	return got, nil
 }
