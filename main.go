@@ -43,16 +43,16 @@ const companion = "/data/what-does-a-message-protocol-add"
 func (m *YoarsWorkspace) Rebuild(
 	// +optional
 	// +default="deepseek-flash-232735"
-	run string,
+	corpusRun string,
 	// +optional
 	// +default="2026-08-25T23:29:40"
 	cut string,
 	// +defaultPath="/scripts"
 	scripts *dagger.Directory,
 ) *dagger.Directory {
-	return m.corpus(run).
+	return m.corpus(corpusRun).
 		WithDirectory("/scripts", scripts).
-		WithExec([]string{"python3", "-I", "/scripts/rebuild.py", m.runDir(run), companion, cut, "/out"}).
+		WithExec([]string{"python3", "-I", "/scripts/rebuild.py", m.runDir(corpusRun), companion, cut, "/out"}).
 		Directory("/out")
 }
 
@@ -63,17 +63,17 @@ func (m *YoarsWorkspace) Verify(
 	workspace *dagger.Directory,
 	// +optional
 	// +default="deepseek-flash-232735"
-	run string,
+	corpusRun string,
 	// +optional
 	// +default="2026-08-25T23:29:40"
 	cut string,
 	// +defaultPath="/scripts"
 	scripts *dagger.Directory,
 ) (string, error) {
-	return m.corpus(run).
+	return m.corpus(corpusRun).
 		WithDirectory("/scripts", scripts).
 		WithDirectory("/ws", workspace).
-		WithExec([]string{"python3", "-I", "/scripts/verify.py", m.runDir(run), companion, cut, "/ws"}).
+		WithExec([]string{"python3", "-I", "/scripts/verify.py", m.runDir(corpusRun), companion, cut, "/ws"}).
 		Stdout(ctx)
 }
 
@@ -83,14 +83,14 @@ func (m *YoarsWorkspace) MatchesCorpus(
 	ctx context.Context,
 	// +optional
 	// +default="deepseek-flash-232735"
-	run string,
+	corpusRun string,
 	// +optional
 	// +default="2026-08-25T23:29:40"
 	cut string,
 	// +defaultPath="/scripts"
 	scripts *dagger.Directory,
 ) error {
-	_, err := m.Verify(ctx, m.Rebuild(run, cut, scripts), run, cut, scripts)
+	_, err := m.Verify(ctx, m.Rebuild(corpusRun, cut, scripts), corpusRun, cut, scripts)
 	return err
 }
 
@@ -101,7 +101,7 @@ func (m *YoarsWorkspace) LateRebuildIsCaught(
 	ctx context.Context,
 	// +optional
 	// +default="deepseek-flash-232735"
-	run string,
+	corpusRun string,
 	// +optional
 	// +default="2026-08-25T23:29:40"
 	cut string,
@@ -111,7 +111,7 @@ func (m *YoarsWorkspace) LateRebuildIsCaught(
 	// +defaultPath="/scripts"
 	scripts *dagger.Directory,
 ) error {
-	out, err := m.Verify(ctx, m.Rebuild(run, lateCut, scripts), run, cut, scripts)
+	out, err := m.Verify(ctx, m.Rebuild(corpusRun, lateCut, scripts), corpusRun, cut, scripts)
 	if err == nil {
 		return fmt.Errorf("a workspace rebuilt at %s passed verification at %s:\n%s", lateCut, cut, out)
 	}

@@ -26,7 +26,7 @@ Checks, with defaults for the first case (`deepseek-flash-232735`, cut at
 
 ```sh
 dagger check                  # both, with the defaults
-dagger call rebuild --run <run> --cut <iso-time> export --path ./ws
+dagger call rebuild --corpus-run <run> --cut <iso-time> export --path ./ws
 ```
 
 The corpus and the companion source are downloaded from Zenodo at run time
