@@ -1,0 +1,53 @@
+/// FROZEN PROTOCOL 2: calibrated cuts per variant, then one sealed test.
+///
+/// Committed before any calibrated metric is computed. Uses the answers
+/// already collected on CAL in round one (e3c0808); no new CAL calls.
+module Protocol2
+
+instrument = "unchanged from Protocol.pkl: jev-1.14.0, the two AuthorsGrade questions, the same payloads"
+
+/// What changes: the cut. Per variant and per fact (agreed, integrated), a cut
+/// is fitted instead of 0.5. The category is still derived as score_v4 does.
+calibration {
+  rule = "the cut maximising balanced accuracy (TPR - FPR) for that fact; ties to the cut nearest 0.5"
+  candidates = "midpoints between consecutive distinct scores, plus 0 and 1"
+  crossValidation = "5 folds over CAL: runs ordered by sha256 of name; fold = position mod 5; each fold scored with cuts fitted on the other four"
+  final = "for the sealed test, cuts are fitted once on all 60 CAL runs and frozen"
+}
+
+selection {
+  measured = "cross-validated on CAL, every variant and raw treated identically"
+  eligible = "exact >= raw_cv - 0.05; IWA recall >= raw_cv; TV <= raw_cv + 0.05; coverage 60/60"
+  winner = "lowest median tokens among eligible (shuffle excluded; it is a control)"
+  tieBreak = "within 5% tokens: higher exact, then higher IWA recall"
+  noWinner = "if none is eligible, nothing goes to VAL"
+}
+
+sealedTest {
+  what = "the winner and raw, each with its frozen CAL cuts, on the 107 VAL runs, sent once in one batch with 10 raw anchors before and after"
+  rawOnVal = "raw is re-sent in the same batch; the morning's raw answers on VAL are not used"
+  report = "everything in Protocol.reporting, for the winner and raw side by side, paired"
+}
+
+/// Predictions, written before the calibrated numbers exist.
+/// Cross-validated on CAL; 80% intervals as +/-.
+predictionsCal {
+  ["raw"] { exact = 0.80; iwaRecall = 0.55 }
+  ["speech"] { exact = 0.62; iwaRecall = 0.45 }
+  ["trace"] { exact = 0.40; iwaRecall = 0.20 }
+  ["code-raw"] { exact = 0.45; iwaRecall = 0.40 }   // integration has no evidence: ~half the runs land wrong
+  ["code-extracted"] { exact = 0.45; iwaRecall = 0.40 }
+  ["git"] { exact = 0.68; iwaRecall = 0.35 }
+  ["code-extracted+git"] { exact = 0.80; iwaRecall = 0.60 }
+  ["trace+code-extracted+git"] { exact = 0.77; iwaRecall = 0.60 }
+}
+intervalCal { exact = 0.10; iwaRecall = 0.20 }
+
+predictedWinner = "code-extracted+git"
+
+/// For the sealed test, if code-extracted+git is the winner.
+predictionsVal {
+  ["code-extracted+git"] { exact = 0.80; iwaRecall = 0.55 }
+  ["raw"] { exact = 0.80; iwaRecall = 0.50 }
+}
+intervalVal { exact = 0.08; iwaRecall = 0.25 }
