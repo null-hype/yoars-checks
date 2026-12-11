@@ -12,6 +12,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Install Dagger
-        run: curl -fsSL https://dl.dagger.io/dagger/install.sh | BIN_DIR=/usr/local/bin DAGGER_VERSION=0.21.8 sudo -E sh
+        run: curl -fsSL https://dl.dagger.io/dagger/install.sh | sudo env BIN_DIR=/usr/local/bin DAGGER_VERSION=0.21.8 sh
       - name: dagger check ${{ matrix.check }}
         run: dagger --progress=plain check ${{ matrix.check }}
