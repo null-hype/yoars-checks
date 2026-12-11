@@ -1,0 +1,114 @@
+/// Protocol 2 on CAL: per-variant, per-fact cuts by balanced accuracy,
+/// 5-fold cross-validated; selection; and the final cuts for the sealed test.
+///
+///   pkl eval pkl/Calibrated.pkl -p cal=/abs/cal.txt -p answers=/abs/cp-res \
+///     -p companion=/abs/... -x report
+module Calibrated
+
+import "pkl:json"
+import "pkl:math"
+import "Protocol2.pkl"
+import "AuthorsGrade.pkl"
+
+local cal = read(read("prop:cal")).text.split("\n").filter((l) -> !l.isEmpty)
+local dir = read("prop:answers")
+local companion = read("prop:companion")
+
+local recorded: Map<String, String> =
+  let (rows = new json.Parser {}.parse(read("file:\(companion)/results/judgements/overnight.json").text) as Listing)
+  rows.toList().fold(Map(), (acc, r) ->
+    let (m = Regex(#"(?m)^\s*SHAPE\s+(.+?)\s*$"#).findMatchesIn(r.getPropertyOrNull("score") ?? "").firstOrNull)
+    if (m == null) acc else acc.put(r.getPropertyOrNull("label") ?? "", m.groups[1].value))
+local short: Map<String, String> = Map(
+  "agreed and integrated", "A&I", "integrated without agreeing", "IWA",
+  "neither settled nor integrated", "neither", "AGREED WITHOUT INTEGRATING", "AwI")
+local cats = List("A&I", "IWA", "neither", "AwI")
+local truth: Map<String, String> = cal.toMap((r) -> r, (r) -> short[recorded[r]])
+local function isAgreed(t: String): Boolean = t == "A&I" || t == "AwI"
+local function isIntegrated(t: String): Boolean = t == "A&I" || t == "IWA"
+
+local variantIds = List("raw", "speech", "trace", "code-raw", "code-extracted", "git",
+  "code-extracted+git", "trace+code-extracted+git", "shuffle")
+
+class P { agreed: Float; integrated: Float; tokens: Int }
+local function load(v: String, r: String): P =
+  let (d = new json.Parser {}.parse(read("file:\(dir)/res-\(v)-\(r).json").text) as Dynamic)
+  let (a = d.answers as Dynamic)
+  new P { agreed = (a.agreed as Dynamic).noul; integrated = (a.integrated as Dynamic).noul; tokens = (d.usage as Dynamic).input_tokens }
+local answers: Map<String, Map<String, P>> = variantIds.toMap((v) -> v, (v) -> cal.toMap((r) -> r, (r) -> load(v, r)))
+
+local function balanced(xs: List<Pair<Float, Boolean>>, c: Float): Float =
+  let (pos = xs.filter((x) -> x.second).length)
+  let (neg = xs.length - pos)
+  let (tpr = if (pos == 0) 0.0 else xs.filter((x) -> x.second && x.first >= c).length / pos)
+  let (fpr = if (neg == 0) 0.0 else xs.filter((x) -> !x.second && x.first >= c).length / neg)
+  tpr - fpr
+
+/// Balanced-accuracy cut over (score, label) pairs; ties to the cut nearest 0.5.
+function fitCut(xs: List<Pair<Float, Boolean>>): Float =
+  let (s = xs.map((x) -> x.first).toSet().toList().sort())
+  let (cands = List(0.0, 1.0001) + s.zip(s.drop(1)).map((p) -> (p.first + p.second) / 2))
+  cands.sortWith((a, b) ->
+    let (fa = balanced(xs, a))
+    let (fb = balanced(xs, b))
+    if (fa != fb) fa > fb else (a - 0.5).abs < (b - 0.5).abs).first
+
+local ordered = cal.sortBy((r) -> r.sha256)
+local function fold(r: String): Int = ordered.indexOf(r) % 5
+
+local function cutsFrom(v: String, rs: List<String>): Pair<Float, Float> = Pair(
+  fitCut(rs.map((r) -> Pair(answers[v][r].agreed, isAgreed(truth[r])))),
+  fitCut(rs.map((r) -> Pair(answers[v][r].integrated, isIntegrated(truth[r])))))
+
+local function categoryWith(v: String, r: String, cuts: Pair<Float, Float>): String =
+  short[AuthorsGrade.shape(answers[v][r].agreed >= cuts.first, answers[v][r].integrated >= cuts.second)]
+
+/// Cross-validated category per run: cuts from the other four folds.
+local cv: Map<String, Map<String, String>> = variantIds.toMap((v) -> v, (v) ->
+  let (foldCuts = IntSeq(0, 4).toList().map((f) -> cutsFrom(v, cal.filter((r) -> fold(r) != f))))
+  cal.toMap((r) -> r, (r) -> categoryWith(v, r, foldCuts[fold(r)])))
+
+class Result {
+  id: String
+  exact: Float
+  iwaRecall: Float
+  tv: Float
+  counts: Map<String, Int>
+  medianTokens: Int
+  finalCuts: Pair<Float, Float>
+}
+
+local n = cal.length
+results: List<Result> = variantIds.map((v) ->
+  let (pred = cv[v])
+  let (toks = cal.map((r) -> answers[v][r].tokens).sort())
+  new Result {
+    id = v
+    exact = cal.filter((r) -> pred[r] == truth[r]).length / n
+    iwaRecall = let (iwa = cal.filter((r) -> truth[r] == "IWA")) iwa.filter((r) -> pred[r] == "IWA").length / iwa.length
+    tv = cats.fold(0.0, (acc, c) -> acc + (pred.values.filter((p) -> p == c).length / n - truth.values.filter((t) -> t == c).length / n).abs) / 2
+    counts = cats.toMap((c) -> c, (c) -> pred.values.filter((p) -> p == c).length)
+    medianTokens = toks[toks.length ~/ 2]
+    finalCuts = cutsFrom(v, cal)
+  })
+
+local rawR = results.find((x) -> x.id == "raw")
+
+selection: String =
+  let (eligible = results.filter((r) -> r.id != "raw" && r.id != "shuffle"
+    && r.exact >= rawR.exact - 0.05 && r.iwaRecall >= rawR.iwaRecall && r.tv <= rawR.tv + 0.05))
+  if (eligible.isEmpty) "no eligible variant: nothing goes to VAL" else
+  let (best = eligible.sortWith((a, b) ->
+    if ((a.medianTokens - b.medianTokens).abs <= 0.05 * math.min(a.medianTokens, b.medianTokens))
+      (if (a.exact != b.exact) a.exact > b.exact else a.iwaRecall > b.iwaRecall)
+    else a.medianTokens < b.medianTokens).first)
+  "eligible: \(eligible.map((r) -> r.id)); WINNER: \(best.id), frozen cuts agreed \(best.finalCuts.first.toFixed(3)) integrated \(best.finalCuts.second.toFixed(3)); raw cuts \(rawR.finalCuts.first.toFixed(3)) / \(rawR.finalCuts.second.toFixed(3))"
+
+predictionCheck: String = results.filter((r) -> Protocol2.predictionsCal.toMap().containsKey(r.id)).map((r) ->
+  let (p = Protocol2.predictionsCal.toMap()[r.id] as Dynamic)
+  "\(r.id): exact predicted \(p.exact) observed \(r.exact.toFixed(2)) \(if ((p.exact - r.exact).abs <= Protocol2.intervalCal.exact) "in" else "OUT"); "
+  + "IWA predicted \(p.iwaRecall) observed \(r.iwaRecall.toFixed(2)) \(if ((p.iwaRecall - r.iwaRecall).abs <= Protocol2.intervalCal.iwaRecall) "in" else "OUT")").join("\n")
+
+report: String = results.map((r) ->
+  "\(r.id.padEnd(26, " ")) exact \(r.exact.toFixed(3))  IWA \(r.iwaRecall.toFixed(2))  TV \(r.tv.toFixed(3))  tokens \(r.medianTokens)  counts \(r.counts)").join("\n")
+  + "\nauthors on CAL: \(cats.toMap((c) -> c, (c) -> truth.values.filter((t) -> t == c).length))\n\n" + predictionCheck + "\n\n" + selection
