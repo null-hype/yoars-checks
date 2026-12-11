@@ -1,0 +1,5 @@
+verifySplit = List("fixture-a", "fixture-b")
+buildPayload {
+  after = "verifySplit"
+  spec = read("env:POC_PAYLOAD")
+}
