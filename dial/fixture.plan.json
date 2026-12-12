@@ -1,0 +1,16 @@
+{
+  "goal": "Synthetic fixture: a five-issue plan, part way through.",
+  "issues": [
+    {"key": "new:fetch-data", "title": "Fetch the data by checksum", "blockedBy": []},
+    {"key": "new:rebuild", "title": "Rebuild the workspace at the cut", "blockedBy": ["new:fetch-data"]},
+    {"key": "new:replay", "title": "Replay the recorded thread", "blockedBy": ["new:rebuild"]},
+    {"key": "new:score", "title": "Score the replay against the plan", "blockedBy": ["new:rebuild"]},
+    {"key": "new:review", "title": "Human review of the scores", "blockedBy": ["new:replay", "new:score"]}
+  ],
+  "due": ["new:score"],
+  "records": [
+    {"issue": "new:fetch-data", "at": "2026-12-01", "what": "landed", "evidence": [{"sha": "1111111"}]},
+    {"issue": "new:rebuild", "at": "2026-12-02", "what": "landed", "evidence": [{"sha": "2222222"}]},
+    {"issue": "new:replay", "at": "2026-12-03", "what": "dispatched", "evidence": [{"path": "out/replay.json"}]}
+  ]
+}

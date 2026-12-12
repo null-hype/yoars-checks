@@ -1,0 +1,95 @@
+/// What the Chronograph face reads: one plan, reduced to an arc per issue.
+///
+/// The face is the Chronograph from the "Agent Instruments" sketch ("Where are
+/// we in plan.pkl? Each arc on the outer ring is one issue"). A plan-as-code
+/// plan has no status field, so the status here is derived from its records,
+/// the way Plan.pkl says it should be; `due` is taken from the plan itself.
+///
+///   pkl eval -f json my.plan.pkl > plan.json          # in the plan's repo
+///   pkl eval pkl/PlanDial.pkl -p plan=/abs/plan.json > dial.json
+///
+/// The plan is read as JSON, so this module needs no access to Plan.pkl.
+module PlanDial
+
+import "pkl:json"
+
+typealias Status = "landed"|"stopped"|"in-progress"|"due"|"blocked"
+
+class Last {
+  at: String
+  what: String
+  evidence: List<String>
+}
+
+class IssueDial {
+  key: String
+  title: String
+  status: Status
+  blockedBy: List<String>
+  /// The issue's newest record, if it has one.
+  last: Last?
+}
+
+class Dial {
+  goal: String
+  issues: List<IssueDial>
+  due: List<String>
+  counts: Map<Status, Int>
+  /// Handoffs and the losses delta-zero found in them. Nothing writes these
+  /// for a plan yet, so they stay null and the face shows "no data", not 0.
+  handoffs: Int?
+  losses: Int?
+}
+
+/// json.Parser gives Listings; plans printed by other renderers may give Lists.
+local function L(x: Any): List = if (x == null) List() else if (x is Listing) x.toList() else x as List
+
+local function cite(e: Dynamic): String =
+  e.getPropertyOrNull("sha") ?? e.getPropertyOrNull("path") ?? e.getPropertyOrNull("id") ?? e.getPropertyOrNull("href") ?? "?"
+
+local function lastIndex(rs: List<Dynamic>, what: String): Int =
+  rs.foldIndexed(-1, (i, acc, r) -> if (r.what == what) i else acc)
+
+/// Landed: a landed record that no reopened record follows, and the newest
+/// record isn't a stop. Stopped: the newest record is a stop. Any other
+/// record (projected, dispatched, a checkpoint) means work is under way, and
+/// takes the issue off `due`, as Plan.pkl's `due` does.
+function statusOf(rs: List<Dynamic>, due: List<String>, key: String): Status =
+  if (rs.isEmpty) (if (due.contains(key)) "due" else "blocked")
+  else if (rs.last.what == "stopped") "stopped"
+  else if (lastIndex(rs, "landed") > lastIndex(rs, "reopened")) "landed"
+  else "in-progress"
+
+function of(plan: Dynamic): Dial = new {
+  local records: List<Dynamic> = L(plan.getPropertyOrNull("records"))
+  local dueKeys: List<String> = L(plan.due)
+  goal = plan.goal
+  due = dueKeys
+  issues = L(plan.issues).map((i) ->
+    let (rs = records.filter((r) -> r.issue == i.key))
+      new IssueDial {
+        key = i.key
+        title = i.title
+        status = statusOf(rs, dueKeys, i.key)
+        blockedBy = L(i.getPropertyOrNull("blockedBy"))
+        last = if (rs.isEmpty) null else new Last {
+          at = rs.last.at
+          what = rs.last.what
+          evidence = L(rs.last.evidence).map((e) -> cite(e))
+        }
+      })
+  counts = List("landed", "stopped", "in-progress", "due", "blocked")
+    .toMap((s) -> s, (s) -> issues.filter((x) -> x.status == s).length)
+  handoffs = null
+  losses = null
+}
+
+local path = read?("prop:plan")
+
+/// Set when run with `-p plan=`; the tests call `of` directly.
+dial: Dial? = if (path == null) null else of(new json.Parser {}.parse(read("file://" + path!!.replaceAll(" ", "%20")).text) as Dynamic)
+
+output {
+  value = dial
+  renderer = new JsonRenderer { omitNullProperties = false }
+}

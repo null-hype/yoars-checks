@@ -1,0 +1,60 @@
+/// Facts about the status the Chronograph shows for each issue.
+///   pkl test pkl/PlanDial.test.pkl
+amends "pkl:test"
+
+import "pkl:json"
+import "PlanDial.pkl"
+
+/// A plan as `pkl eval -f json` prints one, cut down. Synthetic: five issues,
+/// one in each state, plus a landing that was later reopened.
+local plan = new json.Parser {}.parse("""
+  {
+    "goal": "A synthetic plan with one issue in each state.",
+    "issues": [
+      {"key": "new:a", "title": "Landed", "blockedBy": []},
+      {"key": "new:b", "title": "Landed, then reopened", "blockedBy": []},
+      {"key": "new:c", "title": "Projected only", "blockedBy": []},
+      {"key": "new:d", "title": "Stopped", "blockedBy": []},
+      {"key": "new:e", "title": "Due", "blockedBy": ["new:a"]},
+      {"key": "new:f", "title": "Blocked", "blockedBy": ["new:b"]}
+    ],
+    "due": ["new:e"],
+    "records": [
+      {"issue": "new:a", "at": "2026-12-01", "what": "landed", "evidence": [{"sha": "abc1234"}]},
+      {"issue": "new:b", "at": "2026-12-02", "what": "landed", "evidence": [{"sha": "def5678"}]},
+      {"issue": "new:c", "at": "2026-12-02", "what": "projected", "evidence": [{"href": "https://example.com/c"}]},
+      {"issue": "new:d", "at": "2026-12-03", "what": "stopped", "evidence": [{"path": "out/d.json"}]},
+      {"issue": "new:b", "at": "2026-12-04", "what": "reopened", "evidence": [{"path": "out/b.json"}]}
+    ]
+  }
+  """) as Dynamic
+
+local dial = PlanDial.of(plan)
+local function status(k: String) = dial.issues.find((i) -> i.key == k).status
+
+facts {
+  ["Each issue's status comes from its records"] {
+    status("new:a") == "landed"
+    status("new:d") == "stopped"
+    status("new:e") == "due"
+    status("new:f") == "blocked"
+  }
+  ["A landing that was reopened is no longer landed"] {
+    status("new:b") == "in-progress"
+  }
+  ["A projected issue isn't due, as in Plan.pkl, but isn't landed either"] {
+    status("new:c") == "in-progress"
+    !dial.due.contains("new:c")
+  }
+  ["The newest record is shown with its evidence"] {
+    dial.issues.find((i) -> i.key == "new:b").last.what == "reopened"
+    dial.issues.find((i) -> i.key == "new:a").last.evidence == List("abc1234")
+    dial.issues.find((i) -> i.key == "new:e").last == null
+  }
+  ["Counts add up, and nothing pretends to know handoffs"] {
+    dial.counts.values.fold(0, (a, n) -> a + n) == dial.issues.length
+    dial.counts["in-progress"] == 2
+    dial.handoffs == null
+    dial.losses == null
+  }
+}

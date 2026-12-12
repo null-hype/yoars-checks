@@ -1,0 +1,272 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Chronograph: where are we in the plan?</title>
+<!--
+  The Chronograph face from the "Agent Instruments" sketch (delta-zero frontend
+  sketches, 2026-12-09): "Where are we in plan.pkl? Each arc on the outer ring
+  is one issue. The sub-dials count handoffs and the losses delta-zero found in
+  them." Same tokens and drawing helpers; three changes:
+    - it reads a PlanDial (pkl/PlanDial.pkl) instead of a fixture array;
+    - arcs are 360/n wide, so a 1-issue and a 12-issue plan both fit;
+    - handoffs and losses have no source yet, so the sub-dials say "no data".
+  It shows progress through the plan, not drift. Drift is the Compass and
+  Barometer, which need per-message scores (CIT-707, waiting on CIT-700).
+
+  Open the file as it is for the embedded synthetic fixture, choose a
+  dial.json with the file picker, or serve it and pass ?dial=<url>.
+-->
+<style>
+:root {
+  --bg: #E7EBEE; --panel: #F3F5F7; --fg: #131B24; --muted: #5A6572; --line: #C5CDD5;
+  --dial: #FBFCFC; --ink: #131B24; --lume: #217A66; --lume-soft: rgba(33,122,102,.16);
+  --alert: #C8412A; --brass: #9A6E22;
+  --display: "Barlow Condensed", "Arial Narrow", system-ui, sans-serif;
+  --body: "IBM Plex Sans", system-ui, -apple-system, "Segoe UI", sans-serif;
+  --mono: "IBM Plex Mono", ui-monospace, "SFMono-Regular", Menlo, monospace;
+  color-scheme: light;
+}
+@media (prefers-color-scheme: dark) { :root {
+  --bg: #0C1116; --panel: #121920; --fg: #E2E7EB; --muted: #8E9AA6; --line: #2A3540;
+  --dial: #161E26; --ink: #E2E7EB; --lume: #7DDCC0; --lume-soft: rgba(125,220,192,.14);
+  --alert: #FF7B5E; --brass: #D8AD5C; color-scheme: dark } }
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--fg); font: 15px/1.55 var(--body); }
+.wrap { max-width: 980px; margin: 0 auto; padding: 32px 16px 56px; display: grid; gap: 24px; }
+h1, h2 { font-family: var(--display); font-weight: 600; text-transform: uppercase; margin: 0; letter-spacing: .01em; }
+h1 { font-size: clamp(32px, 5vw, 48px); line-height: 1; }
+h2 { font-size: 20px; }
+p { margin: 0; max-width: 66ch; }
+.eyebrow { font: 12px var(--mono); letter-spacing: .08em; text-transform: uppercase; color: var(--muted); }
+.top { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 12px; align-items: end; }
+.src { display: flex; gap: 10px; align-items: center; font-size: 13px; color: var(--muted); }
+.main { display: grid; grid-template-columns: minmax(0, 340px) minmax(0, 1fr); gap: 24px; align-items: start; }
+@media (max-width: 760px) { .main { grid-template-columns: minmax(0, 1fr); } }
+.face { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 20px; display: grid; gap: 10px; }
+svg.dial { width: 100%; max-width: 300px; aspect-ratio: 1; justify-self: center; display: block; }
+.legend { display: flex; flex-wrap: wrap; gap: 6px 14px; font-size: 13px; color: var(--muted); }
+.legend span::before { content: ""; display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 6px; vertical-align: -1px; background: var(--sw); }
+table { width: 100%; border-collapse: collapse; font-size: 14px; }
+th, td { text-align: left; padding: 8px 6px; border-bottom: 1px solid var(--line); vertical-align: top; }
+th { font: 12px var(--mono); text-transform: uppercase; letter-spacing: .06em; color: var(--muted); font-weight: 400; }
+td.n { font: 600 15px var(--display); color: var(--muted); width: 2em; }
+code, .mono { font: 12.5px var(--mono); }
+.pill { font: 12px var(--mono); padding: 1px 8px; border-radius: 99px; border: 1px solid currentColor; white-space: nowrap; }
+.landed { color: var(--lume); } .in-progress { color: var(--brass); } .due { color: var(--ink); }
+.stopped { color: var(--alert); } .blocked { color: var(--muted); }
+.goal { font-size: 15px; }
+.err { color: var(--alert); font: 13px var(--mono); }
+.f-dial { fill: var(--dial); stroke: var(--line); stroke-width: 1; }
+.f-ink { fill: var(--ink); } .s-ink { stroke: var(--ink); }
+.f-mut { fill: var(--muted); } .s-mut { stroke: var(--muted); }
+.f-lume { fill: var(--lume); } .s-lume { stroke: var(--lume); }
+.f-alert { fill: var(--alert); } .s-alert { stroke: var(--alert); }
+.f-brass { fill: var(--brass); } .s-brass { stroke: var(--brass); }
+.s-line { stroke: var(--line); } .f-none { fill: none; }
+.t { font-family: var(--mono); font-size: 8.5px; letter-spacing: .06em; }
+.td { font-family: var(--display); font-weight: 600; font-size: 15px; }
+.tb { font-family: var(--display); font-weight: 600; font-size: 22px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="top">
+    <div>
+      <span class="eyebrow">Agent Instruments · chronograph</span>
+      <h1>Where are we in the plan?</h1>
+    </div>
+    <label class="src">dial.json <input id="file" type="file" accept=".json,application/json"></label>
+  </div>
+  <p class="goal" id="goal"></p>
+  <div class="main">
+    <article class="face">
+      <svg class="dial" id="face" viewBox="0 0 240 240" role="img" aria-label="Chronograph face"></svg>
+      <div class="legend">
+        <span style="--sw: var(--lume)">landed</span>
+        <span style="--sw: var(--brass)">under way</span>
+        <span style="--sw: var(--ink)">due</span>
+        <span style="--sw: var(--alert)">stopped</span>
+        <span style="--sw: var(--line)">blocked</span>
+      </div>
+      <p class="eyebrow" id="source"></p>
+    </article>
+    <section>
+      <h2>Issues</h2>
+      <table>
+        <thead><tr><th></th><th>Issue</th><th>Status</th><th>Newest record</th></tr></thead>
+        <tbody id="rows"></tbody>
+      </table>
+    </section>
+  </div>
+</div>
+
+<!-- Synthetic fixture: dial/fixture.dial.json, from dial/fixture.plan.json. Not a real plan. -->
+<script id="fixture" type="application/json">
+{
+  "goal": "Synthetic fixture: a five-issue plan, part way through.",
+  "issues": [
+    {
+      "key": "new:fetch-data",
+      "title": "Fetch the data by checksum",
+      "status": "landed",
+      "blockedBy": [],
+      "last": {
+        "at": "2026-12-01",
+        "what": "landed",
+        "evidence": [
+          "1111111"
+        ]
+      }
+    },
+    {
+      "key": "new:rebuild",
+      "title": "Rebuild the workspace at the cut",
+      "status": "landed",
+      "blockedBy": [
+        "new:fetch-data"
+      ],
+      "last": {
+        "at": "2026-12-02",
+        "what": "landed",
+        "evidence": [
+          "2222222"
+        ]
+      }
+    },
+    {
+      "key": "new:replay",
+      "title": "Replay the recorded thread",
+      "status": "in-progress",
+      "blockedBy": [
+        "new:rebuild"
+      ],
+      "last": {
+        "at": "2026-12-03",
+        "what": "dispatched",
+        "evidence": [
+          "out/replay.json"
+        ]
+      }
+    },
+    {
+      "key": "new:score",
+      "title": "Score the replay against the plan",
+      "status": "due",
+      "blockedBy": [
+        "new:rebuild"
+      ],
+      "last": null
+    },
+    {
+      "key": "new:review",
+      "title": "Human review of the scores",
+      "status": "blocked",
+      "blockedBy": [
+        "new:replay",
+        "new:score"
+      ],
+      "last": null
+    }
+  ],
+  "due": [
+    "new:score"
+  ],
+  "counts": {
+    "landed": 2,
+    "stopped": 0,
+    "in-progress": 1,
+    "due": 1,
+    "blocked": 1
+  },
+  "handoffs": null,
+  "losses": null
+}
+</script>
+
+<script>
+(() => {
+const rad = d => d * Math.PI / 180, clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+const f = n => n.toFixed(2);
+const esc = s => String(s).replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+// 0° = 12 o'clock, clockwise (helpers as in the sketch)
+const P = (r, d, cx = 120, cy = 120) => [cx + r * Math.sin(rad(d)), cy - r * Math.cos(rad(d))];
+const ln = (r1, r2, d, cls, w = 1, cx, cy) => { const [a, b] = P(r1, d, cx, cy), [c, e] = P(r2, d, cx, cy); return `<line x1="${f(a)}" y1="${f(b)}" x2="${f(c)}" y2="${f(e)}" class="${cls}" stroke-width="${w}" stroke-linecap="round"/>`; };
+const arc = (r, a0, a1, cls, w, extra = "") => { if (a1 - a0 < 0.01) return ""; const [x0, y0] = P(r, a0), [x1, y1] = P(r, a1); return `<path d="M${f(x0)} ${f(y0)}A${r} ${r} 0 ${a1 - a0 > 180 ? 1 : 0} 1 ${f(x1)} ${f(y1)}" class="f-none ${cls}" stroke-width="${w}" stroke-linecap="butt" ${extra}/>`; };
+const txt = (x, y, s, cls = "t f-mut") => `<text x="${f(x)}" y="${f(y)}" text-anchor="middle" dominant-baseline="middle" class="${cls}">${esc(s)}</text>`;
+const tp = (r, d, s, cls) => { const [x, y] = P(r, d); return txt(x, y, s, cls); };
+const hand = (d, len, tail, w, cls, cx, cy) => ln(-tail, len, d, cls, w, cx, cy);
+const cap = (cls = "f-ink", r = 4.5, cx = 120, cy = 120) => `<circle cx="${cx}" cy="${cy}" r="${r}" class="${cls}"/>`;
+
+const RING = { landed: "s-lume", "in-progress": "s-brass", due: "s-ink", stopped: "s-alert", blocked: "s-line" };
+
+function trunc(s, n) { return s.length > n ? s.slice(0, n - 1) + "…" : s; }
+
+function sub(cx, label, val, max, warn) {
+  let t = `<circle cx="${cx}" cy="150" r="25" class="f-dial"/>`;
+  for (let k = 0; k < 10; k++) t += ln(k % 5 ? 21 : 18, 24, k * 36, k % 5 ? "s-mut" : "s-ink", .8, cx, 150);
+  if (val === null || val === undefined) {
+    // Missing data is its own state: no hand, and say so.
+    return t + txt(cx, 150, "no data", "t f-mut") + txt(cx, 186, label, "t f-mut");
+  }
+  t += hand(clamp(val / max, 0, 1) * 360, 18, 4, 2, warn ? "s-alert" : "s-ink", cx, 150) + cap("f-ink", 2.5, cx, 150);
+  return t + txt(cx, 186, label, "t f-mut") + txt(cx, 164, val, "t f-ink");
+}
+
+function chrono(d) {
+  const n = d.issues.length, w = 360 / n, gap = Math.min(3, w * .08);
+  let s = `<circle cx="120" cy="120" r="114" class="f-dial"/>`;
+  d.issues.forEach((iss, k) => {
+    const a0 = k * w + gap, a1 = (k + 1) * w - gap;
+    s += arc(100, a0, a1, RING[iss.status] || "s-line", iss.status === "due" ? 3 : 9);
+    if (iss.status === "in-progress") s += arc(100, a0, a1, "s-brass", 9, 'stroke-dasharray="3 3"');
+    if (n <= 24) s += tp(84, k * w + w / 2, k + 1, "td " + (iss.status === "due" ? "f-ink" : "f-mut"));
+  });
+  // The hand points at the work in front of the plan: the first due issue,
+  // else the first one under way, else the first not landed.
+  const pick = st => d.issues.findIndex(i => i.status === st);
+  let cur = [pick("due"), pick("in-progress"), d.issues.findIndex(i => i.status !== "landed")].find(i => i >= 0);
+  const landed = d.counts.landed || 0;
+  if (cur === undefined) { // everything landed
+    s += txt(120, 70, "all landed", "td f-lume");
+  } else {
+    s += txt(120, 86, trunc(d.issues[cur].title, 20), "td f-ink");
+    // A bezel marker outside the ring, so it never crosses the sub-dials.
+    const pa = cur * w + w / 2, [tx, ty] = P(105, pa), [lx, ly] = P(115, pa - 4), [rx, ry] = P(115, pa + 4);
+    s += `<path d="M${f(tx)} ${f(ty)}L${f(lx)} ${f(ly)}L${f(rx)} ${f(ry)}Z" class="f-alert"/>`;
+  }
+  s += txt(120, 100, `${landed}/${n} landed`, "t f-mut");
+  s += sub(93, "HANDOFFS", d.handoffs, 20, false) + sub(147, "LOSSES", d.losses, 60, (d.losses || 0) > 40);
+  return s;
+}
+
+function rows(d) {
+  return d.issues.map((iss, k) => {
+    const last = iss.last ? `${esc(iss.last.at)} ${esc(iss.last.what)}<br><code>${iss.last.evidence.map(esc).join(", ")}</code>` : `<span class="blocked">no record</span>`;
+    const blk = iss.blockedBy.length ? `<br><span class="eyebrow">after ${iss.blockedBy.map(b => esc(b)).join(", ")}</span>` : "";
+    return `<tr><td class="n">${k + 1}</td><td>${esc(iss.title)}<br><code>${esc(iss.key)}</code>${blk}</td>` +
+      `<td><span class="pill ${esc(iss.status)}">${esc(iss.status === "in-progress" ? "under way" : iss.status)}</span></td><td>${last}</td></tr>`;
+  }).join("");
+}
+
+function render(d, label) {
+  if (!d || !Array.isArray(d.issues) || !d.issues.length) throw new Error("not a PlanDial: no issues");
+  document.getElementById("face").innerHTML = chrono(d);
+  document.getElementById("rows").innerHTML = rows(d);
+  document.getElementById("goal").textContent = d.goal;
+  document.getElementById("source").textContent = label;
+}
+function fail(e) { document.getElementById("goal").innerHTML = `<span class="err">${esc(e.message || e)}</span>`; }
+
+const q = new URLSearchParams(location.search).get("dial");
+if (q) fetch(q).then(r => r.json()).then(d => render(d, q)).catch(fail);
+else try { render(JSON.parse(document.getElementById("fixture").textContent), "synthetic fixture"); } catch (e) { fail(e); }
+document.getElementById("file").addEventListener("change", ev => {
+  const file = ev.target.files[0]; if (!file) return;
+  file.text().then(t => render(JSON.parse(t), file.name)).catch(fail);
+});
+})();
+</script>
+</body>
+</html>
