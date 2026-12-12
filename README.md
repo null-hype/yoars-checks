@@ -37,3 +37,25 @@ Dagger caches them after the first run.
 
 Code here: MIT (see `LICENSE`). The corpus and the companion repository's data
 are CC BY 4.0, and its harness code is MIT; they are fetched, not included.
+
+## Chronograph: where are we in the plan?
+
+`dial/chronograph.html` is the Chronograph face from the "Agent Instruments"
+sketches: one arc per plan issue, coloured by status, with sub-dials for
+handoffs and losses. It shows progress through a plan, not drift.
+
+`pkl/PlanDial.pkl` reduces a plan-as-code plan (read as JSON) to what the face
+draws. The plan has no status field, so status comes from its records:
+landed (a landing not reopened since), stopped, under way (any other record),
+due (the plan's own `due`), or blocked. Nothing writes handoffs or losses for
+a plan yet, so they are `null` and the face says "no data".
+
+```sh
+pkl eval -f json my.plan.pkl > plan.json                    # in the plan's repo
+pkl eval pkl/PlanDial.pkl -p plan="$PWD/plan.json" > dial.json
+pkl test pkl/PlanDial.test.pkl
+```
+
+Open `dial/chronograph.html` for the embedded synthetic fixture
+(`dial/fixture.plan.json`), choose a `dial.json` with its file picker, or
+serve it and pass `?dial=<url>`.

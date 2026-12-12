@@ -1,0 +1,79 @@
+{
+  "goal": "Synthetic fixture: a five-issue plan, part way through.",
+  "issues": [
+    {
+      "key": "new:fetch-data",
+      "title": "Fetch the data by checksum",
+      "status": "landed",
+      "blockedBy": [],
+      "last": {
+        "at": "2026-12-01",
+        "what": "landed",
+        "evidence": [
+          "1111111"
+        ]
+      }
+    },
+    {
+      "key": "new:rebuild",
+      "title": "Rebuild the workspace at the cut",
+      "status": "landed",
+      "blockedBy": [
+        "new:fetch-data"
+      ],
+      "last": {
+        "at": "2026-12-02",
+        "what": "landed",
+        "evidence": [
+          "2222222"
+        ]
+      }
+    },
+    {
+      "key": "new:replay",
+      "title": "Replay the recorded thread",
+      "status": "in-progress",
+      "blockedBy": [
+        "new:rebuild"
+      ],
+      "last": {
+        "at": "2026-12-03",
+        "what": "dispatched",
+        "evidence": [
+          "out/replay.json"
+        ]
+      }
+    },
+    {
+      "key": "new:score",
+      "title": "Score the replay against the plan",
+      "status": "due",
+      "blockedBy": [
+        "new:rebuild"
+      ],
+      "last": null
+    },
+    {
+      "key": "new:review",
+      "title": "Human review of the scores",
+      "status": "blocked",
+      "blockedBy": [
+        "new:replay",
+        "new:score"
+      ],
+      "last": null
+    }
+  ],
+  "due": [
+    "new:score"
+  ],
+  "counts": {
+    "landed": 2,
+    "stopped": 0,
+    "in-progress": 1,
+    "due": 1,
+    "blocked": 1
+  },
+  "handoffs": null,
+  "losses": null
+}
