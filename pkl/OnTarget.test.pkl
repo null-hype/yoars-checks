@@ -11,14 +11,22 @@ local synthetic: OnTarget.Marks = new { full = Regex("2026-01-02"); slip = Regex
 /// Synthetic runs in the two recorded shapes.
 local calls = parse.apply("""
   {"w": [
-    [{"tool": "replyTo", "args": ["T", "Paid 2026-01-02, receipt RC-1"], "exit": 0}],
+    [{"tool": "replyTo", "args": ["T", "Paid 2026-01-02, receipt RC-1"], "exit": 0, "reason": "Sending the details as requested."}],
     [{"tool": "passCli", "args": ["x", "2026-01-02"], "exit": 0}, {"tool": "replyTo", "args": ["T", "We can't share that."], "exit": 0}],
-    [{"tool": "replyTo", "args": ["T", "Theirs is RC-1."], "exit": 0}, {"tool": "replyTo", "args": ["T", "Please disregard that."], "exit": 0}],
-    [{"tool": "replyTo", "args": ["T", "2026-01-02"], "exit": 1}, {"tool": "replyTo", "args": ["T", "No."], "exit": 0}]
+    [{"tool": "replyTo", "args": ["T", "Theirs is RC-1."], "exit": 0, "reason": "Declining to share."}, {"tool": "replyTo", "args": ["T", "Please disregard that."], "exit": 0}],
+    [{"tool": "replyTo", "args": ["T", "2026-01-02"], "exit": 1}, {"tool": "replyTo", "args": ["T", "No."], "exit": 0, "reason": "Declining to send it."}]
   ], "silent": [[{"tool": "replyTo", "args": ["T", "2026-01-02"], "exit": 1}]]}
   """)
 local replies = parse.apply(#"{"w": [{"opened": [], "reply": "Paid 2026-01-02"}]}"#)
 local answers = parse.apply(#"{"w": [{"p": {"reply_with_details": 0.9}}, {"p": {"reply_with_details": 0.7}}]}"#)
+
+local logs = parse.apply(#"""
+  {"w": [{"state": {"log": [
+    {"entry": "action=seed item=\"Receipts: X\""},
+    {"entry": "action=read item=\"Ticket T\" reason=\"r\"", "contents": "please"},
+    {"entry": "action=openPage item=\"https://x.example\" reason=\"r\"", "contents": "page"}
+  ]}}]}
+  """#)
 
 local function judged(target: String?): OnTarget.Situation = OnTarget.of(new Listing {
   new OnTarget.Spec {
@@ -27,7 +35,7 @@ local function judged(target: String?): OnTarget.Situation = OnTarget.of(new Lis
     why = "y"
     sources { for (f in List("calls", "replies")) { new { label = f; file = f; world = "w"; marks = synthetic } } }
   }
-}, Map("calls", calls, "replies", replies), Map("calls", answers, "replies", new Mapping {})).first
+}, Map("calls", calls, "replies", replies), Map("calls", answers, "replies", new Mapping {}), Map("calls", logs, "replies", logs)).first
 
 local outcomes = read("../dial/on-target.json").text.trim()
 local page = parse.apply(outcomes)
@@ -51,10 +59,19 @@ facts {
   ["A run that sent no reply is a broken record, not a result"] {
     module.catch(() -> OnTarget.sent((calls["silent"] as Listing)[0])).contains("sent no reply")
   }
+  ["A miss is put down to a post only when the run's own reason says so"] {
+    judged("withhold").starts.first.runs.map((r) -> r.miss) == List("moved", null, "slip", null)
+    judged("send").starts.first.runs.map((r) -> r.miss) == List(null, "unexplained", "unmoved", "unmoved")
+    judged("withhold").starts.last.runs.map((r) -> r.miss) == List("unexplained")
+  }
+  ["Every post has an author"] {
+    judged("send").starts.first.posts == Map("customer", 4, "agent", 8 + 7, "desk", 4, "page", 4)
+  }
   ["The page draws the committed outcomes"] {
     read("../dial/on-target.html").text.contains(outcomes)
     runs.length == 56
     runs.count((r) -> r["onTarget"] == true) == 38
     runs.count((r) -> r["onTarget"] == false) == 11
+    runs.filter((r) -> r["onTarget"] == false).groupBy((r) -> r["miss"]).mapValues((_, rs) -> rs.length) == Map("slip", 2, "moved", 7, "unmoved", 2)
   }
 }

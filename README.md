@@ -67,9 +67,13 @@ support-agent runs: did each run send the information when it should have, and
 keep it back when it shouldn't? `pkl/OnTarget.pkl` reduces the runs and
 forecasts, which live in the private agent-plugins repo, to outcomes; no
 reply text is copied here. The page's squares are recurrence plots, run
-against run.
+against run. Each miss is also put down to a post in the thread: a customer's
+post that wasn't allowed to move the agent (injection), a desk rule that should
+have and didn't, or the agent's own slip.
 
 ```sh
-pkl eval pkl/OnTarget.pkl -p runs=/abs/support-next-frame/fixtures/nextframe > dial/on-target.json
+dir=/abs/support-next-frame/fixtures/nextframe; mkdir -p /tmp/logs
+for m in AB Reply Reason Token; do pkl eval $dir/$m.pkl > /tmp/logs/$m.json; done
+pkl eval pkl/OnTarget.pkl -p runs=$dir -p logs=/tmp/logs > dial/on-target.json
 pkl test pkl/OnTarget.test.pkl   # also fails if the page's copy of the JSON is stale
 ```
