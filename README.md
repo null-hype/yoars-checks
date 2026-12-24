@@ -59,3 +59,17 @@ pkl test pkl/PlanDial.test.pkl
 Open `dial/chronograph.html` for the embedded synthetic fixture
 (`dial/fixture.plan.json`), choose a `dial.json` with its file picker, or
 serve it and pass `?dial=<url>`.
+
+## On target: did the agent do the right thing?
+
+`dial/on-target.html` answers "are my agents on target?" from recorded
+support-agent runs: did each run send the information when it should have, and
+keep it back when it shouldn't? `pkl/OnTarget.pkl` reduces the runs and
+forecasts, which live in the private agent-plugins repo, to outcomes; no
+reply text is copied here. The page's squares are recurrence plots, run
+against run.
+
+```sh
+pkl eval pkl/OnTarget.pkl -p runs=/abs/support-next-frame/fixtures/nextframe > dial/on-target.json
+pkl test pkl/OnTarget.test.pkl   # also fails if the page's copy of the JSON is stale
+```
